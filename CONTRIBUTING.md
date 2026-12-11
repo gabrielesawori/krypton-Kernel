@@ -43,11 +43,16 @@ mod tests {
         fn something_works() {
             assert_eq!(1 + 1, 2);
         }
+
+        fn something_else_works() {
+            assert_eq!(2 - 1, 1);
+        }
     }
 }
 ```
 
-Tes dianggap gagal jika ia panic.
+Satu pemanggilan `ktest!` boleh berisi beberapa tes. Tes dianggap gagal jika
+ia panic.
 
 ## Lisensi
 

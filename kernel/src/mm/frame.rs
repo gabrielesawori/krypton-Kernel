@@ -98,10 +98,6 @@ pub fn alloc_zeroed(order: usize) -> Option<PhysAddr> {
 /// # Safety
 ///
 /// Tidak boleh ada yang memakai memori blok ini lagi setelah dibebaskan.
-#[cfg_attr(
-    not(feature = "ktest"),
-    expect(dead_code, reason = "first user is the kernel heap")
-)]
 pub unsafe fn free(addr: PhysAddr, order: usize) {
     with_allocator(|a| a.free(addr.pfn(), order));
 }

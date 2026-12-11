@@ -8,7 +8,8 @@ sebuah *future*.
 > **Status: menuju v0.1.** Kernel boot di QEMU lewat Limine (BIOS dan UEFI),
 > memuat GDT, TSS, dan IDT sendiri, menangani exception dengan dump register,
 > mengelola memori fisik dengan buddy allocator, memakai page table sendiri
-> (direct map, izin per section, guard page untuk stack), lalu berhenti. Rencana lengkap menuju v1.0 ada di [ROADMAP.md](ROADMAP.md).
+> (direct map, izin per section, guard page untuk stack), menyediakan heap
+> kernel (slab) untuk `Box`/`Vec`/`String`, lalu berhenti. Rencana lengkap menuju v1.0 ada di [ROADMAP.md](ROADMAP.md).
 
 ## Kebutuhan
 
@@ -49,7 +50,7 @@ Jalankan `cargo xtask help` untuk semua opsi.
 |---|---|
 | `kernel/` | Crate biner kernel: entry point, info boot, logger, driver awal |
 | `crates/arch/` | Lapisan abstraksi hardware; satu-satunya tempat kode khusus arsitektur |
-| `crates/mm/` | Tipe alamat, buddy frame allocator, dan stack dengan guard page; diuji di host |
+| `crates/mm/` | Tipe alamat, buddy frame allocator, heap slab, dan stack dengan guard page; diuji di host |
 | `crates/ktest/` | Registri tes in-kernel (makro `ktest!`) |
 | `xtask/` | Alat build: kernel, image ISO, QEMU, tes |
 | `ROADMAP.md` | Visi, desain async, dan milestone menuju v1.0 |

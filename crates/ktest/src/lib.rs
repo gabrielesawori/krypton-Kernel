@@ -20,12 +20,17 @@ pub struct Test {
     pub func: fn(),
 }
 
-/// Mendefinisikan fungsi dan mendaftarkannya sebagai tes in-kernel.
+/// Mendefinisikan fungsi dan mendaftarkannya sebagai tes in-kernel. Satu
+/// pemanggilan boleh berisi beberapa fungsi.
 ///
 /// ```ignore
 /// ktest::ktest! {
 ///     fn addition_works() {
 ///         assert_eq!(1 + 1, 2);
+///     }
+///
+///     fn subtraction_works() {
+///         assert_eq!(2 - 1, 1);
 ///     }
 /// }
 /// ```
@@ -35,19 +40,21 @@ pub struct Test {
 /// statik `#[used]` dari rlib tetap ikut ditautkan.
 #[macro_export]
 macro_rules! ktest {
-    ($(#[$meta:meta])* fn $name:ident() $body:block) => {
-        $(#[$meta])*
-        fn $name() $body
+    ($($(#[$meta:meta])* fn $name:ident() $body:block)+) => {
+        $(
+            $(#[$meta])*
+            fn $name() $body
 
-        const _: () = {
-            #[used]
-            #[unsafe(link_section = ".ktest")]
-            static TEST: $crate::Test = $crate::Test {
-                name: stringify!($name),
-                module: module_path!(),
-                func: $name,
+            const _: () = {
+                #[used]
+                #[unsafe(link_section = ".ktest")]
+                static TEST: $crate::Test = $crate::Test {
+                    name: stringify!($name),
+                    module: module_path!(),
+                    func: $name,
+                };
             };
-        };
+        )+
     };
 }
 

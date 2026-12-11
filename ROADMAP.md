@@ -212,7 +212,10 @@ selesai dan diuji. Frame allocator buddy dan paging 4 level juga selesai:
 kernel memakai page table sendiri dengan direct map untuk RAM, izin terpisah
 per section (text tidak bisa ditulis, data tidak bisa dieksekusi), dan guard
 page di bawah setiap stack sehingga stack overflow dilaporkan dengan jelas.
-Berikutnya: kernel heap, lalu ACPI, APIC, timer, dan konsol framebuffer.
+Kernel heap (slab di atas buddy) sudah aktif untuk `Box`, `Vec`, dan
+`String`, dengan deteksi free ganda dan use-after-free; tes stres allocator
+lulus di host dan di kernel. Berikutnya: ACPI, APIC, timer, dan konsol
+framebuffer.
 
 **Cakupan:** GDT, TSS, IDT, dan stub trap (asm); exception handler dengan dump
 register; physical frame allocator (buddy); paging 4 level dengan higher-half

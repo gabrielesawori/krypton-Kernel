@@ -1,4 +1,4 @@
-//! Manajemen memori kernel: allocator frame fisik dan page table kernel.
+//! Manajemen memori kernel: allocator frame fisik, page table kernel, dan heap.
 //!
 //! Tata letak ruang alamat virtual kernel (higher half):
 //!
@@ -11,10 +11,12 @@
 //! sehingga stack overflow memicu fault yang terlaporkan.
 
 pub mod frame;
+pub mod heap;
 mod paging;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use mm::buddy::MAX_ORDER;
 use mm::{PAGE_SIZE, PhysAddr, VirtAddr};
 
 use crate::boot::BootInfo;
@@ -24,6 +26,12 @@ static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 
 /// Menyiapkan allocator frame lalu berpindah ke page table milik kernel.
 pub fn init(boot_info: &BootInfo) {
+    // Heap mengandalkan blok di direct map serata blok fisiknya.
+    assert!(
+        boot_info.hhdm_offset.is_multiple_of(PAGE_SIZE << MAX_ORDER),
+        "direct map offset {:#x} is not aligned to the largest frame block",
+        boot_info.hhdm_offset,
+    );
     HHDM_OFFSET.store(boot_info.hhdm_offset, Ordering::Relaxed);
     frame::init(boot_info.memory_map.entries());
     paging::init(boot_info);
@@ -39,6 +47,13 @@ pub fn init(boot_info: &BootInfo) {
 /// Alamat virtual (direct map) untuk alamat fisik `addr`.
 pub fn phys_to_virt(addr: PhysAddr) -> VirtAddr {
     VirtAddr::new(addr.as_u64() + HHDM_OFFSET.load(Ordering::Relaxed))
+}
+
+/// Alamat fisik untuk alamat `addr` di direct map (kebalikan [`phys_to_virt`]).
+pub fn virt_to_phys(addr: VirtAddr) -> PhysAddr {
+    let offset = HHDM_OFFSET.load(Ordering::Relaxed);
+    assert!(addr.as_u64() >= offset, "{addr:?} is not in the direct map");
+    PhysAddr::new(addr.as_u64() - offset)
 }
 
 /// Semua guard page stack kernel, beserta nama stack-nya.

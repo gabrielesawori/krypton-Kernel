@@ -304,26 +304,11 @@ impl<'a> BuddyAllocator<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::Rng;
 
     fn storage(start: u64, end: u64) -> Vec<MaybeUninit<FrameInfo>> {
         let needed = BuddyAllocator::frames_needed(Pfn::new(start), Pfn::new(end));
         (0..needed).map(|_| MaybeUninit::uninit()).collect()
-    }
-
-    /// Generator acak deterministik (xorshift64) supaya tes bisa diulang.
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
-        }
     }
 
     #[test]
