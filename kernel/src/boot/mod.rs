@@ -71,6 +71,25 @@ pub struct BootInfo {
     pub executable: &'static ExecutableAddressResponse,
     /// Alamat fisik RSDP ACPI, jika firmware menyediakannya.
     pub rsdp: Option<PhysAddr>,
+    /// Framebuffer pertama, jika ada layar.
+    pub framebuffer: Option<FramebufferInfo>,
+}
+
+/// Framebuffer linear dari bootloader.
+#[derive(Clone, Copy, Debug)]
+pub struct FramebufferInfo {
+    pub address: PhysAddr,
+    pub width: usize,
+    pub height: usize,
+    /// Byte per baris piksel.
+    pub pitch: usize,
+    pub bpp: u16,
+    /// 1 berarti RGB, satu-satunya model yang didefinisikan Limine.
+    pub memory_model: u8,
+    /// `(ukuran, geser)` setiap komponen warna, dalam bit.
+    pub red: (u8, u8),
+    pub green: (u8, u8),
+    pub blue: (u8, u8),
 }
 
 impl BootInfo {
@@ -88,13 +107,26 @@ impl BootInfo {
         }
 
         let hhdm_offset = HHDM.response().expect("no HHDM response").offset();
-        // Limine memberi alamat RSDP di direct map (HHDM). Alamat di bawah
-        // offset HHDM diperlakukan sebagai alamat fisik, untuk berjaga-jaga
-        // jika perilaku ini berubah.
-        let rsdp = RSDP.response().map(|r| {
-            let address = r.address() as u64;
-            PhysAddr::new(address.checked_sub(hhdm_offset).unwrap_or(address))
-        });
+        // Limine memberi alamat di direct map (HHDM). Alamat di bawah offset
+        // HHDM diperlakukan sebagai alamat fisik, untuk berjaga-jaga jika
+        // perilaku ini berubah.
+        let physical =
+            |address: u64| PhysAddr::new(address.checked_sub(hhdm_offset).unwrap_or(address));
+        let rsdp = RSDP.response().map(|r| physical(r.address() as u64));
+        let framebuffer = FRAMEBUFFER
+            .response()
+            .and_then(|r| r.framebuffers().first())
+            .map(|fb| FramebufferInfo {
+                address: physical(fb.address as u64),
+                width: fb.width as usize,
+                height: fb.height as usize,
+                pitch: fb.pitch as usize,
+                bpp: fb.bpp,
+                memory_model: fb.memory_model,
+                red: (fb.red_mask_size, fb.red_mask_shift),
+                green: (fb.green_mask_size, fb.green_mask_shift),
+                blue: (fb.blue_mask_size, fb.blue_mask_shift),
+            });
 
         Self {
             bootloader: BOOTLOADER_INFO
@@ -106,6 +138,7 @@ impl BootInfo {
                 .response()
                 .expect("no executable address response"),
             rsdp,
+            framebuffer,
         }
     }
 
@@ -147,11 +180,14 @@ impl BootInfo {
             );
         }
 
-        match FRAMEBUFFER
-            .response()
-            .and_then(|r| r.framebuffers().first())
-        {
-            Some(fb) => log::info!("framebuffer: {}x{}, {} bpp", fb.width, fb.height, fb.bpp),
+        match &self.framebuffer {
+            Some(fb) => log::info!(
+                "framebuffer: {}x{}, {} bpp at physical {:#x}",
+                fb.width,
+                fb.height,
+                fb.bpp,
+                fb.address
+            ),
             None => log::info!("framebuffer: none"),
         }
 

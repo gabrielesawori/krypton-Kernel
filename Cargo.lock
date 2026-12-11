@@ -15,11 +15,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "console"
+version = "0.0.1"
+
+[[package]]
 name = "krypton"
 version = "0.0.1"
 dependencies = [
  "acpi",
  "arch",
+ "console",
  "ktest",
  "log",
  "mm",

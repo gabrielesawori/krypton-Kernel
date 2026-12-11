@@ -5,13 +5,16 @@ kompatibilitas dengan ABI syscall Linux, dan semua jalur yang menunggu di dalam
 kernel ditulis dengan `async`/`await`: setiap thread pengguna dijalankan sebagai
 sebuah *future*.
 
-> **Status: menuju v0.1.** Kernel boot di QEMU lewat Limine (BIOS dan UEFI),
-> memuat GDT, TSS, dan IDT sendiri, menangani exception dengan dump register,
-> mengelola memori fisik dengan buddy allocator, memakai page table sendiri
-> (direct map, izin per section, guard page untuk stack), menyediakan heap
-> kernel (slab) untuk `Box`/`Vec`/`String`, membaca tabel ACPI, menyalakan
-> APIC, dan menjalankan timer 1000 Hz yang dikalibrasi terhadap HPET, lalu
-> menunggu interrupt (belum ada yang dijalankan). Rencana lengkap menuju v1.0 ada di [ROADMAP.md](ROADMAP.md).
+> **Status: v0.1 selesai (CPU dan memori).** Kernel boot di QEMU lewat
+> Limine (BIOS dan UEFI), memuat GDT, TSS, dan IDT sendiri, menangani
+> exception dengan dump register, mengelola memori fisik dengan buddy
+> allocator, memakai page table sendiri (direct map, izin per section, guard
+> page untuk stack), menyediakan heap kernel (slab) untuk `Box`/`Vec`/`String`,
+> membaca tabel ACPI, menyalakan APIC, menjalankan timer 1000 Hz yang
+> dikalibrasi terhadap HPET, dan menampilkan log di layar lewat konsol
+> framebuffer. Setelah itu kernel menunggu interrupt, karena belum ada yang
+> dijalankan. Berikutnya v0.2: inti async. Rencana lengkap menuju v1.0 ada di
+> [ROADMAP.md](ROADMAP.md).
 
 ## Kebutuhan
 
@@ -54,6 +57,7 @@ Jalankan `cargo xtask help` untuk semua opsi.
 | `crates/acpi/` | Parser tabel ACPI (RSDP, XSDT, MADT, HPET); diuji di host |
 | `crates/arch/` | Lapisan abstraksi hardware; satu-satunya tempat kode khusus arsitektur |
 | `crates/mm/` | Tipe alamat, buddy frame allocator, heap slab, dan stack dengan guard page; diuji di host |
+| `crates/console/` | Konsol teks di atas framebuffer, dengan font Spleen 8x16; diuji di host |
 | `crates/ktest/` | Registri tes in-kernel (makro `ktest!`) |
 | `xtask/` | Alat build: kernel, image ISO, QEMU, tes |
 | `ROADMAP.md` | Visi, desain async, dan milestone menuju v1.0 |
@@ -61,3 +65,9 @@ Jalankan `cargo xtask help` untuk semua opsi.
 ## Lisensi
 
 MIT. Lihat [LICENSE](LICENSE).
+
+Komponen pihak ketiga yang disertakan:
+
+| Komponen | Lokasi | Lisensi |
+|---|---|---|
+| Font [Spleen](https://github.com/fcambus/spleen) 8x16, versi 2.3.0, oleh Frederic Cambus | `crates/console/src/font.rs` | BSD 2-Clause, lihat [LICENSE-spleen](crates/console/LICENSE-spleen) |

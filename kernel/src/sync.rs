@@ -52,10 +52,6 @@ impl<T> SpinLock<T> {
     }
 
     /// Mengambil lock jika sedang bebas.
-    #[cfg_attr(
-        not(feature = "ktest"),
-        expect(dead_code, reason = "first user is the panic path of the console")
-    )]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let interrupts = cpu::save_and_disable_interrupts();
         if self.acquire() {

@@ -59,6 +59,17 @@ extern "C" fn kernel_main() -> ! {
     boot_info.log_summary();
     mm::init(&boot_info);
 
+    if let Some(framebuffer) = &boot_info.framebuffer {
+        match drivers::framebuffer::init(framebuffer) {
+            Ok(console) => {
+                let (columns, rows) = (console.columns(), console.rows());
+                logger::attach_console(console);
+                log::info!("console: {columns}x{rows} characters on the framebuffer");
+            }
+            Err(error) => log::warn!("console: framebuffer unusable: {error}"),
+        }
+    }
+
     let platform = platform::init(&boot_info);
     irq::init(platform.madt.as_ref());
     time::init(platform.hpet.as_ref());

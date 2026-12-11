@@ -170,6 +170,7 @@ krypton/
 │   ├── acpi/               # parser tabel ACPI (RSDP, XSDT, MADT, HPET; bisa diuji di host)
 │   ├── kasync/             # executor, waker, timer, primitif sync (bisa diuji di host)
 │   ├── arch/               # HAL; x86_64 dulu (GDT/IDT, APIC, trap, paging, entry syscall)
+│   ├── console/            # konsol teks di atas framebuffer (bisa diuji di host)
 │   ├── mm/                 # frame allocator, page table, VMA, heap, COW
 │   ├── task/               # proses, thread, sinyal, kredensial
 │   ├── syscall/            # ABI Linux: tabel dan implementasi syscall
@@ -220,8 +221,10 @@ lulus di host dan di kernel. Tabel ACPI (MADT, HPET) dibaca oleh crate
 I/O APIC aktif, dan IRQ perangkat terbukti sampai ke CPU lewat I/O APIC.
 Timer local APIC dan TSC dikalibrasi terhadap HPET (cadangan: PIT), lalu
 timer berdetak 1000 Hz dan menjadi dasar jam monoton serta cap waktu log.
-`SpinLock` kini mematikan interrupt selama dipegang. Berikutnya: konsol
-framebuffer.
+`SpinLock` kini mematikan interrupt selama dipegang. Konsol framebuffer
+(font Spleen 8x16, memori layar dipetakan write-combining lewat PAT)
+menampilkan log berwarna dan pesan panic di layar. **Semua cakupan dan
+kriteria v0.1 sudah terpenuhi.** Berikutnya: v0.2.
 
 **Cakupan:** GDT, TSS, IDT, dan stub trap (asm); exception handler dengan dump
 register; physical frame allocator (buddy); paging 4 level dengan higher-half

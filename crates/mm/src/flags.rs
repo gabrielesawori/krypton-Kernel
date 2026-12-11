@@ -18,6 +18,9 @@ impl PageFlags {
     pub const GLOBAL: Self = Self(1 << 3);
     /// Tanpa cache, untuk MMIO.
     pub const UNCACHED: Self = Self(1 << 4);
+    /// Write-combining: penulisan dikumpulkan lalu dikirim sekaligus, tanpa
+    /// cache untuk pembacaan. Untuk framebuffer.
+    pub const WRITE_COMBINING: Self = Self(1 << 5);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -54,6 +57,7 @@ impl fmt::Debug for PageFlags {
             (Self::USER, " user"),
             (Self::GLOBAL, " global"),
             (Self::UNCACHED, " uncached"),
+            (Self::WRITE_COMBINING, " write-combining"),
         ] {
             if self.contains(flag) {
                 f.write_str(name)?;
@@ -76,5 +80,9 @@ mod tests {
         assert_eq!(format!("{flags:?}"), "rw- global");
         assert_eq!(format!("{:?}", PageFlags::EXECUTE), "r-x");
         assert_eq!(flags.without(PageFlags::WRITE), PageFlags::GLOBAL);
+        assert_eq!(
+            format!("{:?}", PageFlags::WRITE | PageFlags::WRITE_COMBINING),
+            "rw- write-combining"
+        );
     }
 }

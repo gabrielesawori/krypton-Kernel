@@ -71,6 +71,9 @@ impl PageTableEntry {
         }
         if self.0 & Self::NO_CACHE != 0 {
             flags = flags.union(PageFlags::UNCACHED);
+        } else if self.0 & Self::WRITE_THROUGH != 0 {
+            // Dengan tata letak PAT Krypton, PWT tanpa PCD berarti WC.
+            flags = flags.union(PageFlags::WRITE_COMBINING);
         }
         flags
     }
@@ -141,6 +144,10 @@ pub struct PagingFeatures {
     pub no_execute: bool,
     /// CPU mendukung halaman 1 GiB.
     pub huge_1g: bool,
+    /// PAT sudah diprogram dengan tata letak Krypton ([`init_pat`]), sehingga
+    /// bit PWT tanpa PCD berarti write-combining. Tanpa itu,
+    /// [`PageFlags::WRITE_COMBINING`] dipetakan tanpa cache.
+    pub write_combining: bool,
 }
 
 /// Akses ke memori fisik untuk [`Mapper`].
@@ -377,8 +384,16 @@ impl<M: PhysMemory> Mapper<M> {
         if flags.contains(PageFlags::GLOBAL) {
             bits |= PageTableEntry::GLOBAL;
         }
+        let uncached = PageTableEntry::NO_CACHE | PageTableEntry::WRITE_THROUGH;
         if flags.contains(PageFlags::UNCACHED) {
-            bits |= PageTableEntry::NO_CACHE | PageTableEntry::WRITE_THROUGH;
+            bits |= uncached;
+        } else if flags.contains(PageFlags::WRITE_COMBINING) {
+            // Entri PAT 1 (PWT tanpa PCD dan tanpa bit PAT) adalah WC.
+            bits |= if self.features.write_combining {
+                PageTableEntry::WRITE_THROUGH
+            } else {
+                uncached
+            };
         }
         if !flags.contains(PageFlags::EXECUTE) && self.features.no_execute {
             bits |= PageTableEntry::NO_EXECUTE;
@@ -422,6 +437,63 @@ mod hardware {
             Self {
                 no_execute: registers::efer() & EFER_NO_EXECUTE != 0,
                 huge_1g,
+                // Baru benar setelah `init_pat` berhasil.
+                write_combining: false,
+            }
+        }
+    }
+
+    const MSR_PAT: u32 = 0x277;
+    /// Tata letak PAT Krypton, sama dengan Linux: entri 0-7 berisi WB, WC,
+    /// UC-, UC, WB, WP, UC-, WT. Entri yang tidak memakai bit PAT (0-3) tetap
+    /// sama dengan nilai bawaan setelah reset, kecuali entri 1 (WT menjadi WC).
+    pub const PAT_LAYOUT: u64 = 0x0407_0506_0007_0106;
+    const CR0_NOT_WRITE_THROUGH: u64 = 1 << 29;
+    const CR0_CACHE_DISABLE: u64 = 1 << 30;
+
+    /// Memprogram PAT dengan [`PAT_LAYOUT`]. Mengembalikan `false` jika CPU
+    /// tidak punya PAT.
+    ///
+    /// Mengikuti urutan di Intel SDM vol. 3A §11.12.4: cache dimatikan dan
+    /// dikosongkan, TLB dibuang, PAT ditulis, lalu cache dan TLB dikosongkan
+    /// lagi sebelum cache dinyalakan.
+    ///
+    /// # Safety
+    ///
+    /// Dipanggil dengan interrupt mati, sebelum ada pemetaan yang memakai
+    /// entri PAT 1. Setiap CPU harus memanggilnya sebelum memakai page table
+    /// kernel.
+    pub unsafe fn init_pat() -> bool {
+        if !crate::x86_64::cpuid::has_pat() {
+            return false;
+        }
+        let cr0: u64;
+        // SAFETY: urutan SDM di atas. Mematikan cache sementara hanya
+        // memperlambat CPU; isi memori tetap konsisten karena `wbinvd`.
+        unsafe {
+            asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+            let disabled = (cr0 | CR0_CACHE_DISABLE) & !CR0_NOT_WRITE_THROUGH;
+            asm!("mov cr0, {}", "wbinvd", in(reg) disabled, options(nostack, preserves_flags));
+            flush_all();
+            registers::write_msr(MSR_PAT, PAT_LAYOUT);
+            asm!("wbinvd", options(nostack, preserves_flags));
+            flush_all();
+            asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
+        }
+        true
+    }
+
+    /// Membuang seluruh TLB CPU ini, termasuk entri global.
+    fn flush_all() {
+        let cr4 = registers::cr4();
+        // SAFETY: mematikan lalu menyalakan kembali PGE (atau memuat ulang
+        // CR3 yang sama) hanya membuang TLB.
+        unsafe {
+            if cr4 & CR4_GLOBAL_PAGES != 0 {
+                asm!("mov cr4, {}", "mov cr4, {}", in(reg) cr4 & !CR4_GLOBAL_PAGES, in(reg) cr4,
+                     options(nostack, preserves_flags));
+            } else {
+                asm!("mov cr3, {}", in(reg) registers::cr3(), options(nostack, preserves_flags));
             }
         }
     }
@@ -458,7 +530,7 @@ mod hardware {
 }
 
 #[cfg(target_os = "none")]
-pub use hardware::{activate, active_root, enable_global_pages, flush};
+pub use hardware::{PAT_LAYOUT, activate, active_root, enable_global_pages, flush, init_pat};
 
 #[cfg(test)]
 mod tests {
@@ -472,6 +544,7 @@ mod tests {
     const FEATURES: PagingFeatures = PagingFeatures {
         no_execute: true,
         huge_1g: true,
+        write_combining: true,
     };
 
     /// Memori fisik tiruan: frame ke-n berada di alamat fisik (n + 1) * 4096.
@@ -735,8 +808,8 @@ mod tests {
         let mut memory = FakeMemory::new(usize::MAX);
         let root = memory.alloc_table().unwrap();
         let features = PagingFeatures {
-            no_execute: true,
             huge_1g: false,
+            ..FEATURES
         };
         // SAFETY: `root` baru dialokasikan dari `memory` dan berisi nol.
         let mut m = unsafe { Mapper::new(root, memory, features) };
@@ -773,6 +846,35 @@ mod tests {
             no_nx.leaf_bits(PageFlags::READ_ONLY, PageSize::Size4K) & PageTableEntry::NO_EXECUTE,
             0
         );
+    }
+
+    #[test]
+    fn cache_flags_select_pat_entries() {
+        let cache_bits = PageTableEntry::NO_CACHE | PageTableEntry::WRITE_THROUGH;
+        let mut m = mapper();
+        let bits =
+            |m: &Mapper<FakeMemory>, flags| m.leaf_bits(flags, PageSize::Size4K) & cache_bits;
+        assert_eq!(bits(&m, PageFlags::WRITE), 0);
+        assert_eq!(bits(&m, PageFlags::UNCACHED), cache_bits);
+        assert_eq!(
+            bits(&m, PageFlags::WRITE_COMBINING),
+            PageTableEntry::WRITE_THROUGH
+        );
+        // UNCACHED menang jika keduanya diminta.
+        assert_eq!(
+            bits(&m, PageFlags::UNCACHED | PageFlags::WRITE_COMBINING),
+            cache_bits
+        );
+        // Tanpa PAT yang diprogram, WC turun menjadi tanpa cache.
+        m.features.write_combining = false;
+        assert_eq!(bits(&m, PageFlags::WRITE_COMBINING), cache_bits);
+
+        let wc = PageTableEntry::new(
+            PhysAddr::new(0x1000),
+            PageTableEntry::PRESENT | PageTableEntry::WRITE_THROUGH,
+        );
+        assert!(wc.flags().contains(PageFlags::WRITE_COMBINING));
+        assert!(!wc.flags().contains(PageFlags::UNCACHED));
     }
 
     #[test]

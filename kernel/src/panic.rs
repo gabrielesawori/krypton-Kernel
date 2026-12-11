@@ -23,6 +23,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     // bercampur dengan baris log yang terpotong.
     let mut uart = unsafe { Uart16550::assume_initialized(COM1) };
     let _ = writeln!(uart, "\n*** KERNEL PANIC ***\n{info}");
+    crate::logger::show_panic(info);
 
     #[cfg(feature = "ktest")]
     crate::qemu::exit(crate::qemu::ExitCode::Failure);

@@ -1,0 +1,12 @@
+[package]
+name = "console"
+description = "Krypton framebuffer text console"
+version.workspace = true
+edition.workspace = true
+# Font Spleen di src/font.rs berlisensi BSD-2-Clause (lihat LICENSE-spleen).
+license = "MIT AND BSD-2-Clause"
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true

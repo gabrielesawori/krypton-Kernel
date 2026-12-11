@@ -7,6 +7,7 @@ const LEAF_TSC: u32 = 0x15;
 const LEAF_EXTENDED_MAX: u32 = 0x8000_0000;
 const LEAF_POWER: u32 = 0x8000_0007;
 
+const FEATURES_EDX_PAT: u32 = 1 << 16;
 const FEATURES_ECX_X2APIC: u32 = 1 << 21;
 const FEATURES_ECX_TSC_DEADLINE: u32 = 1 << 24;
 const POWER_EDX_INVARIANT_TSC: u32 = 1 << 8;
@@ -17,6 +18,11 @@ fn max_leaf() -> u32 {
 
 fn max_extended_leaf() -> u32 {
     __cpuid(LEAF_EXTENDED_MAX).eax
+}
+
+/// CPU punya Page Attribute Table.
+pub fn has_pat() -> bool {
+    __cpuid(LEAF_FEATURES).edx & FEATURES_EDX_PAT != 0
 }
 
 /// CPU mendukung mode x2APIC.

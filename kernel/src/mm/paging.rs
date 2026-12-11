@@ -9,8 +9,8 @@
 //!    `.rodata` `r--`, `.data`/`.bss` `rw-`;
 //! 3. tanpa guard page stack kernel;
 //!
-//! lalu memuatnya ke CR3. Framebuffer belum dipetakan; ia butuh tipe cache
-//! write-combining (PAT) dan menyusul bersama konsol framebuffer.
+//! lalu memuatnya ke CR3. Sebelumnya PAT diprogram supaya tersedia tipe
+//! cache write-combining, yang dipakai framebuffer (lewat [`super::mmio`]).
 
 use arch::x86_64::paging::{self, Mapper, PageSize, PageTable, PagingFeatures, PhysMemory};
 use mm::{PAGE_SIZE, PageFlags, PhysAddr, VirtAddr, align_down, align_up};
@@ -48,7 +48,10 @@ unsafe extern "C" {
 }
 
 pub(super) fn init(boot_info: &BootInfo) {
-    let features = PagingFeatures::detect();
+    let mut features = PagingFeatures::detect();
+    // SAFETY: interrupt masih mati dan belum ada pemetaan write-combining.
+    // Page table kernel diaktifkan sesudahnya, yang juga membuang TLB.
+    features.write_combining = unsafe { paging::init_pat() };
     let free_before = frame::stats().free_frames;
 
     let root = frame::alloc_zeroed(0).expect("out of memory for the kernel page table");
@@ -71,9 +74,14 @@ pub(super) fn init(boot_info: &BootInfo) {
 
     let tables = (free_before - frame::stats().free_frames) as u64;
     log::info!(
-        "paging: kernel page table active (NX {}, 1 GiB pages {}, {} of tables)",
+        "paging: kernel page table active (NX {}, 1 GiB pages {}, write-combining {}, {} of tables)",
         if features.no_execute { "on" } else { "off" },
         if features.huge_1g { "on" } else { "off" },
+        if features.write_combining {
+            "on"
+        } else {
+            "off"
+        },
         Bytes(tables * PAGE_SIZE),
     );
     *KERNEL_PAGE_TABLE.lock() = Some(mapper);
@@ -213,6 +221,22 @@ mod tests {
 
     static READ_ONLY_VALUE: u64 = 0x5eed;
     static WRITABLE_VALUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+    ktest::ktest! {
+        fn framebuffer_is_mapped_write_combining() {
+            const MSR_PAT: u32 = 0x277;
+            // SAFETY: MSR PAT ada di CPU yang mendukung PAT, dan kernel hanya
+            // berjalan di CPU seperti itu di QEMU.
+            assert_eq!(unsafe { arch::x86_64::registers::read_msr(MSR_PAT) }, paging::PAT_LAYOUT);
+            let Some(virt) = crate::drivers::framebuffer::mapping() else {
+                log::warn!("no framebuffer; skipping");
+                return;
+            };
+            let flags = translate(virt).expect("framebuffer mapped").flags;
+            assert!(flags.contains(PageFlags::WRITE_COMBINING), "framebuffer mapped {flags:?}");
+            assert!(!flags.contains(PageFlags::EXECUTE));
+        }
+    }
 
     ktest::ktest! {
         fn kernel_page_table_is_active() {
