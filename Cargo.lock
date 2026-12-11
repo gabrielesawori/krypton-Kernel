@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "arch"
 version = "0.0.1"
+dependencies = [
+ "ktest",
+]
 
 [[package]]
 name = "krypton"

@@ -29,3 +29,11 @@ pub fn halt_forever() -> ! {
         halt();
     }
 }
+
+/// Memicu exception breakpoint (`int3`).
+#[inline]
+pub fn breakpoint() {
+    // SAFETY: `int3` hanya memicu trap breakpoint, yang ditangani kernel lalu
+    // kembali ke instruksi berikutnya.
+    unsafe { asm!("int3", options(nostack)) }
+}

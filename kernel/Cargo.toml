@@ -15,7 +15,7 @@ bench = false
 
 [features]
 # Membangun kernel yang menjalankan tes in-kernel lalu mematikan QEMU.
-ktest = []
+ktest = ["arch/ktest"]
 
 [dependencies]
 arch.workspace = true

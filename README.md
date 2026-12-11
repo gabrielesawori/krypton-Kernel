@@ -5,9 +5,9 @@ kompatibilitas dengan ABI syscall Linux, dan semua jalur yang menunggu di dalam
 kernel ditulis dengan `async`/`await`: setiap thread pengguna dijalankan sebagai
 sebuah *future*.
 
-> **Status: M0 (fondasi).** Kernel boot di QEMU lewat Limine (BIOS dan UEFI),
-> mencetak informasi boot ke port serial, lalu berhenti. Rencana lengkap menuju
-> v1.0 ada di [ROADMAP.md](ROADMAP.md).
+> **Status: menuju v0.1.** Kernel boot di QEMU lewat Limine (BIOS dan UEFI),
+> memuat GDT, TSS, dan IDT sendiri, menangani exception dengan dump register,
+> lalu berhenti. Rencana lengkap menuju v1.0 ada di [ROADMAP.md](ROADMAP.md).
 
 ## Kebutuhan
 

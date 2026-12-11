@@ -1,4 +1,48 @@
 //! Dukungan x86_64.
 
 pub mod cpu;
+pub mod gdt;
+pub mod idt;
 pub mod port;
+pub mod registers;
+pub mod trap;
+
+#[cfg(target_os = "none")]
+mod entry;
+
+/// Operand untuk `lgdt` dan `lidt`.
+#[cfg(target_os = "none")]
+#[repr(C, packed(2))]
+struct DescriptorTablePointer {
+    limit: u16,
+    base: u64,
+}
+
+#[cfg(target_os = "none")]
+impl DescriptorTablePointer {
+    fn new<T>(table: &'static T) -> Self {
+        Self {
+            limit: (size_of::<T>() - 1) as u16,
+            base: table as *const T as u64,
+        }
+    }
+}
+
+/// Menyiapkan bootstrap processor: GDT, TSS, dan IDT.
+///
+/// Setelah ini exception ditangani oleh handler kernel. Interrupt eksternal
+/// masih mati.
+///
+/// # Safety
+///
+/// Dipanggil tepat sekali, di BSP, dengan interrupt mati, sebelum CPU lain
+/// dinyalakan.
+#[cfg(target_os = "none")]
+pub unsafe fn init_bsp() {
+    // SAFETY: dijamin oleh pemanggil.
+    unsafe {
+        gdt::BSP_TABLES.load();
+        idt::init();
+        idt::load();
+    }
+}

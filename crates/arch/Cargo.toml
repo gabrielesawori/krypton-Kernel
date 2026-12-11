@@ -7,5 +7,12 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# Mendaftarkan tes in-kernel milik crate ini.
+ktest = ["dep:ktest"]
+
+[dependencies]
+ktest = { workspace = true, optional = true }
+
 [lints]
 workspace = true

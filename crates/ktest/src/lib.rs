@@ -30,8 +30,9 @@ pub struct Test {
 /// }
 /// ```
 ///
-/// Untuk saat ini tes hanya boleh didefinisikan di crate kernel. Entri dari
-/// crate lain bisa dibuang linker jika crate itu tidak direferensikan.
+/// Crate selain kernel mendaftarkan tesnya di balik fitur `ktest` miliknya
+/// sendiri, yang diaktifkan oleh fitur `ktest` crate kernel. rustc menjaga
+/// statik `#[used]` dari rlib tetap ikut ditautkan.
 #[macro_export]
 macro_rules! ktest {
     ($(#[$meta:meta])* fn $name:ident() $body:block) => {

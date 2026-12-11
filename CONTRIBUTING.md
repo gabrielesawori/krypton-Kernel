@@ -32,7 +32,9 @@ dan advisory keamanan dependensi.
 - Logika murni (parser, algoritma, struktur data) ditaruh di crate yang bisa
   dikompilasi di host, lalu diuji dengan `#[test]` biasa.
 - Kode yang butuh hardware atau lingkungan kernel diuji dengan makro
-  `ktest!`. Untuk saat ini tes in-kernel harus berada di crate `kernel`.
+  `ktest!`. Di crate selain `kernel`, taruh tes di balik fitur `ktest` milik
+  crate itu, lalu aktifkan dari fitur `ktest` di `kernel/Cargo.toml` (contoh:
+  `crates/arch`).
 
 ```rust
 #[cfg(feature = "ktest")]

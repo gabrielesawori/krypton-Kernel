@@ -206,6 +206,10 @@ BIOS), CI hijau, dan tes QEMU keluar dengan kode sukses lewat `isa-debug-exit`.
 
 ### v0.1: CPU dan memori
 
+**Progres:** GDT, TSS (dengan stack IST untuk double fault, NMI, dan machine
+check), IDT, stub trap, dan handler exception dengan dump register sudah
+selesai dan diuji. Berikutnya: frame allocator dan paging.
+
 **Cakupan:** GDT, TSS, IDT, dan stub trap (asm); exception handler dengan dump
 register; physical frame allocator (buddy); paging 4 level dengan higher-half
 dan direct map; kernel heap (slab di atas buddy); ACPI (MADT, HPET); Local APIC

@@ -10,6 +10,7 @@ mod drivers;
 mod logger;
 mod panic;
 mod sync;
+mod trap;
 
 #[cfg(feature = "ktest")]
 mod ktest_runner;
@@ -22,8 +23,15 @@ mod qemu;
 /// stack dari bootloader (lihat `boot::STACK_SIZE`).
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
+    // IDT dari Limine kosong, jadi exception apa pun sebelum ini membuat CPU
+    // reset. Muat tabel CPU sebelum melakukan hal lain.
+    // SAFETY: dipanggil sekali, di BSP, dengan interrupt mati; CPU lain belum
+    // dinyalakan.
+    unsafe { arch::init_bsp() };
+
     logger::init();
     log::info!("Krypton Kernel v{}", env!("CARGO_PKG_VERSION"));
+    log::debug!("CPU: GDT, TSS, and IDT loaded");
 
     let boot_info = boot::BootInfo::get();
     boot_info.log_summary();
