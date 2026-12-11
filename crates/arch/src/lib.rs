@@ -17,10 +17,10 @@ pub mod x86_64;
 
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::cpu;
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use self::x86_64::init_bsp;
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::trap::TrapFrame;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use self::x86_64::{init_bsp, stack_guard_pages};
 
 /// Memasang fungsi `fn(&mut TrapFrame)` sebagai handler semua trap
 /// (exception dan interrupt). Dipanggil tepat sekali, di crate kernel.

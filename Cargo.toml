@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "crates/arch", "crates/ktest", "xtask"]
+members = ["kernel", "crates/arch", "crates/ktest", "crates/mm", "xtask"]
 # `cargo build` di root hanya membangun alat host. Kernel dibangun lewat `cargo xtask`.
 default-members = ["xtask"]
 
@@ -13,6 +13,7 @@ rust-version = "1.98"
 [workspace.dependencies]
 arch = { path = "crates/arch" }
 ktest = { path = "crates/ktest" }
+mm = { path = "crates/mm" }
 log = { version = "0.4", default-features = false }
 
 [workspace.lints.rust]

@@ -3,6 +3,7 @@
 pub mod cpu;
 pub mod gdt;
 pub mod idt;
+pub mod paging;
 pub mod port;
 pub mod registers;
 pub mod trap;
@@ -26,6 +27,13 @@ impl DescriptorTablePointer {
             base: table as *const T as u64,
         }
     }
+}
+
+/// Guard page di bawah stack IST milik BSP, beserta nama stack-nya. Page
+/// table kernel tidak boleh memetakan halaman-halaman ini.
+#[cfg(target_os = "none")]
+pub fn stack_guard_pages() -> [(&'static str, mm::VirtAddr); 3] {
+    gdt::BSP_TABLES.guard_pages()
 }
 
 /// Menyiapkan bootstrap processor: GDT, TSS, dan IDT.

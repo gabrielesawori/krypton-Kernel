@@ -17,6 +17,8 @@
 use core::cell::UnsafeCell;
 use core::mem::size_of;
 
+use mm::{GuardedStack, VirtAddr};
+
 #[cfg(target_os = "none")]
 use core::arch::asm;
 
@@ -181,7 +183,7 @@ impl Gdt {
     }
 }
 
-/// Ukuran setiap stack IST.
+/// Ukuran setiap stack IST, tidak termasuk guard page.
 const IST_STACK_SIZE: usize = 32 * 1024;
 
 /// Slot IST (1-7) untuk exception kritis. Exception ini bisa datang saat
@@ -190,26 +192,13 @@ pub const IST_DOUBLE_FAULT: u8 = 1;
 pub const IST_NMI: u8 = 2;
 pub const IST_MACHINE_CHECK: u8 = 3;
 const IST_COUNT: usize = 3;
-
-// TODO(v0.1, paging): beri guard page di bawah setiap stack IST.
-#[repr(C, align(16))]
-struct IstStack(UnsafeCell<[u8; IST_STACK_SIZE]>);
-
-impl IstStack {
-    const fn new() -> Self {
-        Self(UnsafeCell::new([0; IST_STACK_SIZE]))
-    }
-
-    fn top(&self) -> u64 {
-        self.0.get() as u64 + IST_STACK_SIZE as u64
-    }
-}
+const IST_NAMES: [&str; IST_COUNT] = ["double-fault stack", "NMI stack", "machine-check stack"];
 
 /// GDT, TSS, dan stack IST milik satu CPU.
 pub struct CpuTables {
     gdt: UnsafeCell<Gdt>,
     tss: UnsafeCell<Tss>,
-    ist_stacks: [IstStack; IST_COUNT],
+    ist_stacks: [GuardedStack<IST_STACK_SIZE>; IST_COUNT],
 }
 
 // SAFETY: isi tabel hanya diubah oleh `load`, yang menurut kontraknya
@@ -222,7 +211,11 @@ impl CpuTables {
         Self {
             gdt: UnsafeCell::new(Gdt::empty()),
             tss: UnsafeCell::new(Tss::new()),
-            ist_stacks: [IstStack::new(), IstStack::new(), IstStack::new()],
+            ist_stacks: [
+                GuardedStack::new(),
+                GuardedStack::new(),
+                GuardedStack::new(),
+            ],
         }
     }
 
@@ -236,7 +229,7 @@ impl CpuTables {
     pub unsafe fn load(&'static self) {
         let mut ist = [0; 7];
         for (slot, stack) in ist.iter_mut().zip(&self.ist_stacks) {
-            *slot = stack.top();
+            *slot = stack.top().as_u64();
         }
         // SAFETY: dijamin oleh pemanggil: belum ada yang memakai tabel ini.
         // RSP0 baru diisi saat user mode ada (v0.3).
@@ -248,6 +241,11 @@ impl CpuTables {
         // SAFETY: GDT dan TSS ada di dalam `self`, yang `'static`, dan
         // pemanggil menjamin hanya CPU ini yang memuatnya.
         unsafe { gdt.load() };
+    }
+
+    /// Guard page di bawah setiap stack IST, beserta nama stack-nya.
+    pub fn guard_pages(&self) -> [(&'static str, VirtAddr); IST_COUNT] {
+        core::array::from_fn(|i| (IST_NAMES[i], self.ist_stacks[i].guard_page()))
     }
 }
 
@@ -324,7 +322,7 @@ mod ktests {
             // SAFETY: TSS BSP sudah dimuat dan tidak diubah lagi; ini hanya membaca.
             let ist = unsafe { (*BSP_TABLES.tss.get()).interrupt_stacks };
             for (index, stack) in BSP_TABLES.ist_stacks.iter().enumerate() {
-                assert_eq!(ist[index], stack.top());
+                assert_eq!(ist[index], stack.top().as_u64());
                 assert_eq!(ist[index] % 16, 0, "IST stack must be 16-byte aligned");
             }
             assert!(ist[IST_COUNT..].iter().all(|&slot| slot == 0));

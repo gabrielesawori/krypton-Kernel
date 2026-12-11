@@ -20,6 +20,7 @@ ktest = ["arch/ktest"]
 [dependencies]
 arch.workspace = true
 ktest.workspace = true
+mm.workspace = true
 log.workspace = true
 
 [lints]

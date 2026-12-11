@@ -12,6 +12,7 @@ publish = false
 ktest = ["dep:ktest"]
 
 [dependencies]
+mm.workspace = true
 ktest = { workspace = true, optional = true }
 
 [lints]

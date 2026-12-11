@@ -1,0 +1,811 @@
+//! Page table x86_64 (paging 4 level).
+//!
+//! Alamat virtual 48 bit dipecah menjadi empat indeks 9 bit (PML4, PDPT, PD,
+//! PT) ditambah offset 12 bit. Entri di PDPT bisa langsung memetakan halaman
+//! 1 GiB, dan entri di PD halaman 2 MiB (bit `HUGE`).
+//!
+//! [`Mapper`] memanipulasi page table lewat trait [`PhysMemory`], yang
+//! menyediakan akses ke memori fisik dan frame baru untuk tabel. Di kernel,
+//! akses itu lewat direct map. Di tes host, lewat memori tiruan. Mapper tidak
+//! pernah membuang entri TLB sendiri; itu tanggung jawab pemanggil.
+
+use core::fmt;
+
+use mm::{PAGE_SIZE, PageFlags, PhysAddr, VirtAddr};
+
+const ENTRY_COUNT: usize = 512;
+
+/// Satu entri page table.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct PageTableEntry(u64);
+
+impl PageTableEntry {
+    pub const PRESENT: u64 = 1 << 0;
+    pub const WRITABLE: u64 = 1 << 1;
+    pub const USER: u64 = 1 << 2;
+    pub const WRITE_THROUGH: u64 = 1 << 3;
+    pub const NO_CACHE: u64 = 1 << 4;
+    pub const ACCESSED: u64 = 1 << 5;
+    pub const DIRTY: u64 = 1 << 6;
+    /// Di PDPT/PD: entri ini memetakan halaman 1 GiB/2 MiB, bukan menunjuk tabel.
+    pub const HUGE: u64 = 1 << 7;
+    pub const GLOBAL: u64 = 1 << 8;
+    pub const NO_EXECUTE: u64 = 1 << 63;
+    const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+    pub const fn new(addr: PhysAddr, bits: u64) -> Self {
+        Self((addr.as_u64() & Self::ADDRESS_MASK) | bits)
+    }
+
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    pub const fn is_present(self) -> bool {
+        self.0 & Self::PRESENT != 0
+    }
+
+    pub const fn is_huge(self) -> bool {
+        self.0 & Self::HUGE != 0
+    }
+
+    pub const fn address(self) -> PhysAddr {
+        PhysAddr::new(self.0 & Self::ADDRESS_MASK)
+    }
+
+    /// Izin pemetaan dalam bentuk bebas arsitektur.
+    pub const fn flags(self) -> PageFlags {
+        let mut flags = PageFlags::READ_ONLY;
+        if self.0 & Self::WRITABLE != 0 {
+            flags = flags.union(PageFlags::WRITE);
+        }
+        if self.0 & Self::NO_EXECUTE == 0 {
+            flags = flags.union(PageFlags::EXECUTE);
+        }
+        if self.0 & Self::USER != 0 {
+            flags = flags.union(PageFlags::USER);
+        }
+        if self.0 & Self::GLOBAL != 0 {
+            flags = flags.union(PageFlags::GLOBAL);
+        }
+        if self.0 & Self::NO_CACHE != 0 {
+            flags = flags.union(PageFlags::UNCACHED);
+        }
+        flags
+    }
+}
+
+impl fmt::Debug for PageTableEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PageTableEntry({:#x})", self.0)
+    }
+}
+
+/// Satu page table: 512 entri, tepat satu frame.
+#[repr(C, align(4096))]
+pub struct PageTable([PageTableEntry; ENTRY_COUNT]);
+
+impl PageTable {
+    pub const fn new() -> Self {
+        Self([PageTableEntry(0); ENTRY_COUNT])
+    }
+}
+
+impl Default for PageTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Ukuran halaman yang didukung.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PageSize {
+    Size4K,
+    Size2M,
+    Size1G,
+}
+
+impl PageSize {
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::Size4K => PAGE_SIZE,
+            Self::Size2M => 2 * 1024 * 1024,
+            Self::Size1G => 1024 * 1024 * 1024,
+        }
+    }
+
+    /// Level tabel tempat entri halaman ini berada (1 = PT, 4 = PML4).
+    const fn level(self) -> usize {
+        match self {
+            Self::Size4K => 1,
+            Self::Size2M => 2,
+            Self::Size1G => 3,
+        }
+    }
+
+    const fn at_level(level: usize) -> Self {
+        match level {
+            1 => Self::Size4K,
+            2 => Self::Size2M,
+            _ => Self::Size1G,
+        }
+    }
+}
+
+/// Kemampuan paging CPU yang memengaruhi isi page table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagingFeatures {
+    /// Bit NX bisa dipakai (EFER.NXE aktif). Tanpa ini bit 63 dicadangkan dan
+    /// memakainya memicu page fault.
+    pub no_execute: bool,
+    /// CPU mendukung halaman 1 GiB.
+    pub huge_1g: bool,
+}
+
+/// Akses ke memori fisik untuk [`Mapper`].
+pub trait PhysMemory {
+    /// Pointer yang bisa dipakai untuk membaca dan menulis page table di `addr`.
+    fn table_ptr(&self, addr: PhysAddr) -> *mut PageTable;
+
+    /// Mengalokasikan frame berisi nol untuk page table baru.
+    fn alloc_table(&mut self) -> Option<PhysAddr>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapError {
+    /// Alamat virtual bukan alamat kanonik 48 bit.
+    NonCanonical,
+    /// Alamat virtual atau fisik tidak rata terhadap ukuran halaman.
+    Misaligned,
+    /// Sebagian rentang sudah dipetakan.
+    AlreadyMapped,
+    /// Tidak ada frame untuk page table baru.
+    OutOfMemory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmapError {
+    NonCanonical,
+    NotMapped,
+    /// Alamat berada di tengah halaman besar. Memecah halaman besar belum didukung.
+    InsideHugePage,
+}
+
+/// Hasil penerjemahan alamat virtual.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Translation {
+    /// Alamat fisik, termasuk offset di dalam halaman.
+    pub phys: PhysAddr,
+    pub size: PageSize,
+    pub flags: PageFlags,
+}
+
+/// Memanipulasi satu hierarki page table.
+pub struct Mapper<M> {
+    root: PhysAddr,
+    memory: M,
+    features: PagingFeatures,
+}
+
+impl<M: PhysMemory> Mapper<M> {
+    /// # Safety
+    ///
+    /// `root` harus PML4 yang valid dan bisa diakses lewat `memory`, dan
+    /// selama `Mapper` ini ada, tidak ada pihak lain yang mengubah hierarki
+    /// tabel di bawahnya.
+    pub unsafe fn new(root: PhysAddr, memory: M, features: PagingFeatures) -> Self {
+        Self {
+            root,
+            memory,
+            features,
+        }
+    }
+
+    /// Alamat fisik PML4.
+    pub fn root(&self) -> PhysAddr {
+        self.root
+    }
+
+    /// Memetakan satu halaman `size` di `virt` ke `phys`.
+    pub fn map(
+        &mut self,
+        virt: VirtAddr,
+        phys: PhysAddr,
+        size: PageSize,
+        flags: PageFlags,
+    ) -> Result<(), MapError> {
+        if !is_canonical(virt) {
+            return Err(MapError::NonCanonical);
+        }
+        if !virt.is_aligned(size.bytes()) || !phys.is_aligned(size.bytes()) {
+            return Err(MapError::Misaligned);
+        }
+
+        let user = flags.contains(PageFlags::USER);
+        let mut table = self.root;
+        for level in (size.level() + 1..=4).rev() {
+            let slot = self.entry(table, level, virt);
+            // SAFETY: `slot` menunjuk entri di tabel yang valid (invariant
+            // `Mapper`), dan kita punya akses eksklusif.
+            let entry = unsafe { slot.read() };
+            table = if !entry.is_present() {
+                let new = self.memory.alloc_table().ok_or(MapError::OutOfMemory)?;
+                let mut bits = PageTableEntry::PRESENT | PageTableEntry::WRITABLE;
+                if user {
+                    bits |= PageTableEntry::USER;
+                }
+                // SAFETY: sama seperti di atas.
+                unsafe { slot.write(PageTableEntry::new(new, bits)) };
+                new
+            } else if entry.is_huge() {
+                return Err(MapError::AlreadyMapped);
+            } else {
+                if user && entry.bits() & PageTableEntry::USER == 0 {
+                    // Entri perantara harus mengizinkan akses user supaya
+                    // izin di entri daun yang menentukan.
+                    // SAFETY: sama seperti di atas.
+                    unsafe { slot.write(PageTableEntry(entry.bits() | PageTableEntry::USER)) };
+                }
+                entry.address()
+            };
+        }
+
+        let slot = self.entry(table, size.level(), virt);
+        // SAFETY: sama seperti di atas.
+        if unsafe { slot.read() }.is_present() {
+            return Err(MapError::AlreadyMapped);
+        }
+        // SAFETY: sama seperti di atas.
+        unsafe { slot.write(PageTableEntry::new(phys, self.leaf_bits(flags, size))) };
+        Ok(())
+    }
+
+    /// Memetakan rentang `[virt, virt + len)` ke `[phys, phys + len)`, memakai
+    /// halaman sebesar mungkin yang rata dan muat sepenuhnya di rentang itu.
+    ///
+    /// Jika gagal di tengah jalan, bagian yang sudah dipetakan tetap terpetakan.
+    pub fn map_range(
+        &mut self,
+        virt: VirtAddr,
+        phys: PhysAddr,
+        len: u64,
+        flags: PageFlags,
+    ) -> Result<(), MapError> {
+        if !virt.is_aligned(PAGE_SIZE)
+            || !phys.is_aligned(PAGE_SIZE)
+            || !len.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MapError::Misaligned);
+        }
+        let mut offset = 0;
+        while offset < len {
+            let (v, p, remaining) = (virt + offset, phys + offset, len - offset);
+            let size = [PageSize::Size1G, PageSize::Size2M, PageSize::Size4K]
+                .into_iter()
+                .filter(|&s| s != PageSize::Size1G || self.features.huge_1g)
+                .find(|s| {
+                    v.is_aligned(s.bytes()) && p.is_aligned(s.bytes()) && remaining >= s.bytes()
+                })
+                .unwrap_or(PageSize::Size4K);
+            self.map(v, p, size, flags)?;
+            offset += size.bytes();
+        }
+        Ok(())
+    }
+
+    /// Menghapus pemetaan halaman yang dimulai di `virt`, lalu mengembalikan
+    /// pemetaan lamanya.
+    ///
+    /// Entri TLB untuk `virt` harus dibuang oleh pemanggil, dan page table
+    /// yang menjadi kosong tidak dibebaskan.
+    pub fn unmap(&mut self, virt: VirtAddr) -> Result<Translation, UnmapError> {
+        if !is_canonical(virt) {
+            return Err(UnmapError::NonCanonical);
+        }
+        let (slot, level) = self.find_leaf(virt).ok_or(UnmapError::NotMapped)?;
+        let size = PageSize::at_level(level);
+        if !virt.is_aligned(size.bytes()) {
+            return Err(UnmapError::InsideHugePage);
+        }
+        // SAFETY: `slot` adalah entri daun di tabel yang valid.
+        let entry = unsafe { slot.read() };
+        // SAFETY: sama seperti di atas.
+        unsafe { slot.write(PageTableEntry(0)) };
+        Ok(Translation {
+            phys: leaf_address(entry, size),
+            size,
+            flags: entry.flags(),
+        })
+    }
+
+    /// Menerjemahkan alamat virtual ke alamat fisik.
+    pub fn translate(&self, virt: VirtAddr) -> Option<Translation> {
+        if !is_canonical(virt) {
+            return None;
+        }
+        let (slot, level) = self.find_leaf(virt)?;
+        let size = PageSize::at_level(level);
+        // SAFETY: `slot` adalah entri daun di tabel yang valid.
+        let entry = unsafe { slot.read() };
+        Some(Translation {
+            phys: leaf_address(entry, size) + virt.offset_in(size.bytes()),
+            size,
+            flags: entry.flags(),
+        })
+    }
+
+    /// Mencari entri daun yang memetakan `virt`, beserta level-nya.
+    fn find_leaf(&self, virt: VirtAddr) -> Option<(*mut PageTableEntry, usize)> {
+        let mut table = self.root;
+        for level in (1..=4).rev() {
+            let slot = self.entry(table, level, virt);
+            // SAFETY: `slot` menunjuk entri di tabel yang valid.
+            let entry = unsafe { slot.read() };
+            if !entry.is_present() {
+                return None;
+            }
+            if level == 1 || (level <= 3 && entry.is_huge()) {
+                return Some((slot, level));
+            }
+            table = entry.address();
+        }
+        None
+    }
+
+    /// Pointer ke entri untuk `virt` di `table` (tabel level `level`).
+    fn entry(&self, table: PhysAddr, level: usize, virt: VirtAddr) -> *mut PageTableEntry {
+        let index = (virt.as_u64() >> (12 + 9 * (level - 1))) as usize % ENTRY_COUNT;
+        // `addr_of_mut!` tidak membuat referensi, jadi tidak ada aliasing
+        // `&mut` yang tumpang tindih walaupun dua entri tabel sama diakses.
+        let table = self.memory.table_ptr(table);
+        // SAFETY: `index` < 512, jadi pointer tetap di dalam tabel.
+        unsafe { (&raw mut (*table).0).cast::<PageTableEntry>().add(index) }
+    }
+
+    fn leaf_bits(&self, flags: PageFlags, size: PageSize) -> u64 {
+        let mut bits = PageTableEntry::PRESENT;
+        if size != PageSize::Size4K {
+            bits |= PageTableEntry::HUGE;
+        }
+        if flags.contains(PageFlags::WRITE) {
+            bits |= PageTableEntry::WRITABLE;
+        }
+        if flags.contains(PageFlags::USER) {
+            bits |= PageTableEntry::USER;
+        }
+        if flags.contains(PageFlags::GLOBAL) {
+            bits |= PageTableEntry::GLOBAL;
+        }
+        if flags.contains(PageFlags::UNCACHED) {
+            bits |= PageTableEntry::NO_CACHE | PageTableEntry::WRITE_THROUGH;
+        }
+        if !flags.contains(PageFlags::EXECUTE) && self.features.no_execute {
+            bits |= PageTableEntry::NO_EXECUTE;
+        }
+        bits
+    }
+}
+
+/// Alamat fisik halaman dari entri daun. Untuk halaman besar, bit 12 adalah
+/// bit PAT, bukan bagian alamat.
+fn leaf_address(entry: PageTableEntry, size: PageSize) -> PhysAddr {
+    entry.address().align_down(size.bytes())
+}
+
+/// Alamat kanonik 48 bit: bit 63..47 semuanya sama.
+pub fn is_canonical(virt: VirtAddr) -> bool {
+    let value = virt.as_u64();
+    (((value << 16) as i64) >> 16) as u64 == value
+}
+
+#[cfg(target_os = "none")]
+mod hardware {
+    use core::arch::asm;
+
+    use mm::{PhysAddr, VirtAddr};
+
+    use super::{PageTableEntry, PagingFeatures};
+    use crate::x86_64::registers;
+
+    const CR4_GLOBAL_PAGES: u64 = 1 << 7;
+    const EFER_NO_EXECUTE: u64 = 1 << 11;
+    const CPUID_EXT_FEATURES: u32 = 0x8000_0001;
+    const CPUID_EDX_1G_PAGES: u32 = 1 << 26;
+
+    impl PagingFeatures {
+        /// Membaca kemampuan paging CPU yang sedang berjalan.
+        pub fn detect() -> Self {
+            let max_extended = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+            let huge_1g = max_extended >= CPUID_EXT_FEATURES
+                && core::arch::x86_64::__cpuid(CPUID_EXT_FEATURES).edx & CPUID_EDX_1G_PAGES != 0;
+            Self {
+                no_execute: registers::efer() & EFER_NO_EXECUTE != 0,
+                huge_1g,
+            }
+        }
+    }
+
+    /// PML4 yang sedang aktif.
+    pub fn active_root() -> PhysAddr {
+        PhysAddr::new(registers::cr3() & PageTableEntry::ADDRESS_MASK)
+    }
+
+    /// Mengaktifkan hierarki page table di `root`.
+    ///
+    /// # Safety
+    ///
+    /// `root` harus memetakan semua yang sedang dipakai CPU: kode yang
+    /// berjalan, stack, dan data yang akan diakses sesudahnya.
+    pub unsafe fn activate(root: PhysAddr) {
+        // SAFETY: dijamin oleh pemanggil.
+        unsafe { asm!("mov cr3, {}", in(reg) root.as_u64(), options(nostack, preserves_flags)) };
+    }
+
+    /// Mengaktifkan dukungan halaman global (CR4.PGE). Limine mematikannya.
+    pub fn enable_global_pages() {
+        let cr4 = registers::cr4() | CR4_GLOBAL_PAGES;
+        // SAFETY: hanya bit PGE yang berubah. Menyalakannya juga membuang
+        // seluruh TLB, yang aman.
+        unsafe { asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags)) };
+    }
+
+    /// Membuang entri TLB untuk halaman yang berisi `virt` di CPU ini.
+    pub fn flush(virt: VirtAddr) {
+        // SAFETY: `invlpg` hanya membuang cache terjemahan.
+        unsafe { asm!("invlpg [{}]", in(reg) virt.as_u64(), options(nostack, preserves_flags)) };
+    }
+}
+
+#[cfg(target_os = "none")]
+pub use hardware::{activate, active_root, enable_global_pages, flush};
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::boxed::Box;
+    use std::vec::Vec;
+
+    use super::*;
+
+    const FEATURES: PagingFeatures = PagingFeatures {
+        no_execute: true,
+        huge_1g: true,
+    };
+
+    /// Memori fisik tiruan: frame ke-n berada di alamat fisik (n + 1) * 4096.
+    struct FakeMemory {
+        tables: Vec<*mut PageTable>,
+        limit: usize,
+    }
+
+    impl FakeMemory {
+        fn new(limit: usize) -> Self {
+            Self {
+                tables: Vec::new(),
+                limit,
+            }
+        }
+    }
+
+    impl Drop for FakeMemory {
+        fn drop(&mut self) {
+            for &table in &self.tables {
+                // SAFETY: setiap pointer berasal dari `Box::into_raw` di
+                // `alloc_table` dan hanya dibebaskan sekali di sini.
+                drop(unsafe { Box::from_raw(table) });
+            }
+        }
+    }
+
+    impl PhysMemory for FakeMemory {
+        fn table_ptr(&self, addr: PhysAddr) -> *mut PageTable {
+            self.tables[(addr.as_u64() / PAGE_SIZE - 1) as usize]
+        }
+
+        fn alloc_table(&mut self) -> Option<PhysAddr> {
+            if self.tables.len() == self.limit {
+                return None;
+            }
+            self.tables.push(Box::into_raw(Box::new(PageTable::new())));
+            Some(PhysAddr::new(self.tables.len() as u64 * PAGE_SIZE))
+        }
+    }
+
+    fn mapper_with_limit(limit: usize) -> Mapper<FakeMemory> {
+        let mut memory = FakeMemory::new(limit);
+        let root = memory.alloc_table().unwrap();
+        // SAFETY: `root` baru dialokasikan dari `memory` dan berisi nol.
+        unsafe { Mapper::new(root, memory, FEATURES) }
+    }
+
+    fn mapper() -> Mapper<FakeMemory> {
+        mapper_with_limit(usize::MAX)
+    }
+
+    const KERNEL: u64 = 0xffff_ffff_8000_0000;
+
+    #[test]
+    fn map_and_translate_4k() {
+        let mut m = mapper();
+        let flags = PageFlags::WRITE | PageFlags::GLOBAL;
+        m.map(
+            VirtAddr::new(KERNEL),
+            PhysAddr::new(0x20_0000),
+            PageSize::Size4K,
+            flags,
+        )
+        .unwrap();
+
+        let t = m.translate(VirtAddr::new(KERNEL + 0x123)).unwrap();
+        assert_eq!(t.phys, PhysAddr::new(0x20_0123));
+        assert_eq!(t.size, PageSize::Size4K);
+        assert_eq!(t.flags, flags);
+        assert_eq!(m.translate(VirtAddr::new(KERNEL + PAGE_SIZE)), None);
+        // PML4, PDPT, PD, dan PT.
+        assert_eq!(m.memory.tables.len(), 4);
+    }
+
+    #[test]
+    fn map_and_translate_huge_pages() {
+        let mut m = mapper();
+        let two_mib = PageSize::Size2M.bytes();
+        let one_gib = PageSize::Size1G.bytes();
+        m.map(
+            VirtAddr::new(KERNEL),
+            PhysAddr::new(4 * two_mib),
+            PageSize::Size2M,
+            PageFlags::EXECUTE,
+        )
+        .unwrap();
+        m.map(
+            VirtAddr::new(0xffff_8000_0000_0000),
+            PhysAddr::new(one_gib),
+            PageSize::Size1G,
+            PageFlags::WRITE,
+        )
+        .unwrap();
+
+        let t = m.translate(VirtAddr::new(KERNEL + 0x1_2345)).unwrap();
+        assert_eq!(
+            (t.phys, t.size, t.flags),
+            (
+                PhysAddr::new(4 * two_mib + 0x1_2345),
+                PageSize::Size2M,
+                PageFlags::EXECUTE
+            )
+        );
+
+        let t = m.translate(VirtAddr::new(0xffff_8000_3000_0000)).unwrap();
+        assert_eq!(
+            (t.phys, t.size),
+            (PhysAddr::new(one_gib + 0x3000_0000), PageSize::Size1G)
+        );
+    }
+
+    #[test]
+    fn overlapping_mappings_are_rejected() {
+        let mut m = mapper();
+        let v = VirtAddr::new(KERNEL);
+        m.map(
+            v,
+            PhysAddr::new(0x1000),
+            PageSize::Size4K,
+            PageFlags::READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            m.map(
+                v,
+                PhysAddr::new(0x2000),
+                PageSize::Size4K,
+                PageFlags::READ_ONLY
+            ),
+            Err(MapError::AlreadyMapped)
+        );
+        // Halaman 2 MiB di atas tabel yang sudah berisi halaman 4 KiB.
+        assert_eq!(
+            m.map(v, PhysAddr::new(0), PageSize::Size2M, PageFlags::READ_ONLY),
+            Err(MapError::AlreadyMapped)
+        );
+
+        let big = VirtAddr::new(KERNEL + PageSize::Size1G.bytes());
+        m.map(
+            big,
+            PhysAddr::new(0),
+            PageSize::Size2M,
+            PageFlags::READ_ONLY,
+        )
+        .unwrap();
+        // Halaman 4 KiB di dalam halaman 2 MiB yang sudah ada.
+        assert_eq!(
+            m.map(
+                big + 0x5000,
+                PhysAddr::new(0),
+                PageSize::Size4K,
+                PageFlags::READ_ONLY
+            ),
+            Err(MapError::AlreadyMapped)
+        );
+    }
+
+    #[test]
+    fn invalid_addresses_are_rejected() {
+        let mut m = mapper();
+        let flags = PageFlags::READ_ONLY;
+        assert_eq!(
+            m.map(
+                VirtAddr::new(0x0000_8000_0000_0000),
+                PhysAddr::new(0),
+                PageSize::Size4K,
+                flags
+            ),
+            Err(MapError::NonCanonical)
+        );
+        assert_eq!(
+            m.map(
+                VirtAddr::new(KERNEL + 1),
+                PhysAddr::new(0),
+                PageSize::Size4K,
+                flags
+            ),
+            Err(MapError::Misaligned)
+        );
+        assert_eq!(
+            m.map(
+                VirtAddr::new(KERNEL),
+                PhysAddr::new(0x1000),
+                PageSize::Size2M,
+                flags
+            ),
+            Err(MapError::Misaligned)
+        );
+        assert_eq!(m.translate(VirtAddr::new(0x0000_8000_0000_0000)), None);
+    }
+
+    #[test]
+    fn running_out_of_table_frames_is_reported() {
+        // Hanya root dan satu tabel tambahan.
+        let mut m = mapper_with_limit(2);
+        let result = m.map(
+            VirtAddr::new(KERNEL),
+            PhysAddr::new(0),
+            PageSize::Size4K,
+            PageFlags::READ_ONLY,
+        );
+        assert_eq!(result, Err(MapError::OutOfMemory));
+    }
+
+    #[test]
+    fn unmap_removes_mapping() {
+        let mut m = mapper();
+        let v = VirtAddr::new(KERNEL + 0x7000);
+        m.map(v, PhysAddr::new(0x9000), PageSize::Size4K, PageFlags::WRITE)
+            .unwrap();
+        let old = m.unmap(v).unwrap();
+        assert_eq!(
+            (old.phys, old.size, old.flags),
+            (PhysAddr::new(0x9000), PageSize::Size4K, PageFlags::WRITE)
+        );
+        assert_eq!(m.translate(v), None);
+        assert_eq!(m.unmap(v), Err(UnmapError::NotMapped));
+
+        // Page table yang kosong tidak dibebaskan, jadi halaman besar dipetakan
+        // di slot PD lain.
+        let huge = VirtAddr::new(KERNEL + 2 * PageSize::Size2M.bytes());
+        m.map(
+            huge,
+            PhysAddr::new(0),
+            PageSize::Size2M,
+            PageFlags::READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(m.unmap(huge + 0x1000), Err(UnmapError::InsideHugePage));
+        assert_eq!(m.unmap(huge).unwrap().size, PageSize::Size2M);
+    }
+
+    #[test]
+    fn map_range_uses_largest_fitting_pages() {
+        let mut m = mapper();
+        let two_mib = PageSize::Size2M.bytes();
+        // Mulai 4 KiB sebelum batas 2 MiB, berakhir 8 KiB setelah batas berikutnya.
+        let start = 2 * two_mib - PAGE_SIZE;
+        let len = PAGE_SIZE + two_mib + 2 * PAGE_SIZE;
+        let base = 0xffff_8000_0000_0000;
+        m.map_range(
+            VirtAddr::new(base + start),
+            PhysAddr::new(start),
+            len,
+            PageFlags::WRITE,
+        )
+        .unwrap();
+
+        let size_at = |offset: u64| m.translate(VirtAddr::new(base + offset)).map(|t| t.size);
+        assert_eq!(size_at(start), Some(PageSize::Size4K));
+        assert_eq!(size_at(2 * two_mib), Some(PageSize::Size2M));
+        assert_eq!(size_at(3 * two_mib), Some(PageSize::Size4K));
+        assert_eq!(size_at(3 * two_mib + PAGE_SIZE), Some(PageSize::Size4K));
+        assert_eq!(size_at(3 * two_mib + 2 * PAGE_SIZE), None);
+        assert_eq!(size_at(start - PAGE_SIZE), None);
+    }
+
+    #[test]
+    fn map_range_respects_missing_1g_support() {
+        let mut memory = FakeMemory::new(usize::MAX);
+        let root = memory.alloc_table().unwrap();
+        let features = PagingFeatures {
+            no_execute: true,
+            huge_1g: false,
+        };
+        // SAFETY: `root` baru dialokasikan dari `memory` dan berisi nol.
+        let mut m = unsafe { Mapper::new(root, memory, features) };
+        let one_gib = PageSize::Size1G.bytes();
+        m.map_range(
+            VirtAddr::new(0xffff_8000_0000_0000),
+            PhysAddr::new(0),
+            one_gib,
+            PageFlags::WRITE,
+        )
+        .unwrap();
+        assert_eq!(
+            m.translate(VirtAddr::new(0xffff_8000_0000_0000))
+                .unwrap()
+                .size,
+            PageSize::Size2M
+        );
+    }
+
+    #[test]
+    fn leaf_bits_follow_flags_and_features() {
+        let m = mapper();
+        let bits = m.leaf_bits(PageFlags::READ_ONLY, PageSize::Size4K);
+        assert_eq!(bits, PageTableEntry::PRESENT | PageTableEntry::NO_EXECUTE);
+        let bits = m.leaf_bits(PageFlags::EXECUTE | PageFlags::GLOBAL, PageSize::Size2M);
+        assert_eq!(
+            bits,
+            PageTableEntry::PRESENT | PageTableEntry::HUGE | PageTableEntry::GLOBAL
+        );
+
+        let mut no_nx = mapper();
+        no_nx.features.no_execute = false;
+        assert_eq!(
+            no_nx.leaf_bits(PageFlags::READ_ONLY, PageSize::Size4K) & PageTableEntry::NO_EXECUTE,
+            0
+        );
+    }
+
+    #[test]
+    fn user_mappings_open_intermediate_tables() {
+        let mut m = mapper();
+        m.map(
+            VirtAddr::new(0x40_0000),
+            PhysAddr::new(0x1000),
+            PageSize::Size4K,
+            PageFlags::USER,
+        )
+        .unwrap();
+        let mut table = m.root();
+        for level in (2..=4).rev() {
+            // SAFETY: tabel valid milik mapper tes.
+            let entry = unsafe { m.entry(table, level, VirtAddr::new(0x40_0000)).read() };
+            assert_ne!(entry.bits() & PageTableEntry::USER, 0, "level {level}");
+            table = entry.address();
+        }
+        assert!(
+            m.translate(VirtAddr::new(0x40_0000))
+                .unwrap()
+                .flags
+                .contains(PageFlags::USER)
+        );
+    }
+
+    #[test]
+    fn canonical_addresses() {
+        assert!(is_canonical(VirtAddr::new(0)));
+        assert!(is_canonical(VirtAddr::new(0x0000_7fff_ffff_ffff)));
+        assert!(is_canonical(VirtAddr::new(0xffff_8000_0000_0000)));
+        assert!(!is_canonical(VirtAddr::new(0x0000_8000_0000_0000)));
+        assert!(!is_canonical(VirtAddr::new(0xdead_beef_0000)));
+    }
+}

@@ -20,12 +20,15 @@ SECTIONS
     . = 0xffffffff80000000;
     __kernel_start = .;
 
+    __text_start = .;
     .text : {
         *(.text .text.*)
     } :text
+    __text_end = .;
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
+    __rodata_start = .;
     .rodata : {
         *(.rodata .rodata.*)
         *(.data.rel.ro .data.rel.ro.*)
@@ -37,9 +40,11 @@ SECTIONS
         KEEP(*(.ktest))
         __ktest_end = .;
     } :rodata
+    __rodata_end = .;
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
+    __data_start = .;
     .data : {
         /* Request Limine harus berada di antara penanda awal dan akhir. */
         KEEP(*(.limine_requests_start))
@@ -52,6 +57,7 @@ SECTIONS
         *(.bss .bss.*)
         *(COMMON)
     } :data
+    __data_end = .;
 
     __kernel_end = .;
 

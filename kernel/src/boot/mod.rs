@@ -5,20 +5,16 @@
 
 mod limine;
 
-use core::fmt;
-
 use self::limine::{
     BaseRevision, BootloaderInfoRequest, BootloaderInfoResponse, ExecutableAddressRequest,
     FirmwareType, FirmwareTypeRequest, FramebufferRequest, HhdmRequest, MemmapRequest,
-    MemmapResponse, MemoryKind, MpRequest, RequestsEndMarker, RequestsStartMarker, RsdpRequest,
-    StackSizeRequest,
+    MemmapResponse, MpRequest, RequestsEndMarker, RequestsStartMarker, RsdpRequest,
 };
+pub use self::limine::{ExecutableAddressResponse, MemmapEntry, MemoryKind};
+use crate::units::Bytes;
 
 /// Base revision Limine yang dipakai Krypton.
 const BASE_REVISION: u64 = 6;
-
-/// Ukuran stack kernel per CPU. Build debug Rust cukup boros stack.
-const STACK_SIZE: u64 = 256 * 1024;
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -35,10 +31,6 @@ static BOOTLOADER_INFO: BootloaderInfoRequest = BootloaderInfoRequest::new_reque
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static FIRMWARE_TYPE: FirmwareTypeRequest = FirmwareTypeRequest::new_request();
-
-#[used]
-#[unsafe(link_section = ".limine_requests")]
-static STACK_SIZE_REQUEST: StackSizeRequest = StackSizeRequest::new_request(STACK_SIZE);
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
@@ -73,6 +65,8 @@ pub struct BootInfo {
     pub bootloader: &'static BootloaderInfoResponse,
     pub hhdm_offset: u64,
     pub memory_map: &'static MemmapResponse,
+    /// Lokasi fisik dan virtual image kernel.
+    pub executable: &'static ExecutableAddressResponse,
 }
 
 impl BootInfo {
@@ -95,6 +89,9 @@ impl BootInfo {
                 .expect("no bootloader info response"),
             hhdm_offset: HHDM.response().expect("no HHDM response").offset(),
             memory_map: MEMMAP.response().expect("no memory map response"),
+            executable: EXECUTABLE_ADDRESS
+                .response()
+                .expect("no executable address response"),
         }
     }
 
@@ -118,13 +115,11 @@ impl BootInfo {
             log::info!("firmware: {name}");
         }
 
-        if let Some(address) = EXECUTABLE_ADDRESS.response() {
-            log::info!(
-                "kernel: physical base {:#x}, virtual base {:#x}",
-                address.physical_base,
-                address.virtual_base,
-            );
-        }
+        log::info!(
+            "kernel: physical base {:#x}, virtual base {:#x}",
+            self.executable.physical_base,
+            self.executable.virtual_base,
+        );
         log::info!("HHDM offset: {:#x}", self.hhdm_offset);
 
         self.log_memory_map();
@@ -175,88 +170,8 @@ impl BootInfo {
 
         log::info!(
             "memory: {} usable, {} bootloader-reclaimable",
-            Size(usable),
-            Size(reclaimable),
+            Bytes(usable),
+            Bytes(reclaimable),
         );
-    }
-}
-
-/// Menampilkan jumlah byte dalam satuan biner (KiB, MiB, GiB).
-struct Size(u64);
-
-impl fmt::Display for Size {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
-        let mut unit = 0;
-        while unit + 1 < UNITS.len() && self.0 >= 1 << (10 * (unit + 1)) {
-            unit += 1;
-        }
-        let divisor = 1u64 << (10 * unit);
-        let whole = self.0 / divisor;
-        // Satu angka desimal, dibulatkan ke bawah.
-        let tenths = (self.0 % divisor) * 10 / divisor;
-        if tenths == 0 {
-            write!(f, "{whole} {}", UNITS[unit])
-        } else {
-            write!(f, "{whole}.{tenths} {}", UNITS[unit])
-        }
-    }
-}
-
-#[cfg(feature = "ktest")]
-mod tests {
-    use super::Size;
-    use core::fmt::Write;
-
-    /// Buffer kecil untuk menguji `Display` tanpa alokasi.
-    struct Buf {
-        data: [u8; 32],
-        len: usize,
-    }
-
-    impl Write for Buf {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let end = self.len + s.len();
-            self.data
-                .get_mut(self.len..end)
-                .ok_or(core::fmt::Error)?
-                .copy_from_slice(s.as_bytes());
-            self.len = end;
-            Ok(())
-        }
-    }
-
-    fn render(bytes: u64) -> Buf {
-        let mut buf = Buf {
-            data: [0; 32],
-            len: 0,
-        };
-        write!(buf, "{}", Size(bytes)).unwrap();
-        buf
-    }
-
-    fn assert_renders(bytes: u64, expected: &str) {
-        let buf = render(bytes);
-        assert_eq!(
-            core::str::from_utf8(&buf.data[..buf.len]).unwrap(),
-            expected
-        );
-    }
-
-    ktest::ktest! {
-        fn size_formats_exact_units() {
-            assert_renders(0, "0 B");
-            assert_renders(512, "512 B");
-            assert_renders(4096, "4 KiB");
-            assert_renders(512 * 1024 * 1024, "512 MiB");
-            assert_renders(2 * 1024 * 1024 * 1024, "2 GiB");
-        }
-    }
-
-    ktest::ktest! {
-        fn size_formats_fractional_units() {
-            assert_renders(1536, "1.5 KiB");
-            assert_renders(1024 * 1024 + 512 * 1024, "1.5 MiB");
-        }
     }
 }

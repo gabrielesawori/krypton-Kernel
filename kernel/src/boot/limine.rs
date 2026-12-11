@@ -211,23 +211,6 @@ impl FirmwareTypeResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Stack size
-
-pub type StackSizeRequest = Request<StackSizeResponse, u64>;
-
-impl StackSizeRequest {
-    /// Meminta stack sebesar `bytes` untuk setiap CPU.
-    pub const fn new_request(bytes: u64) -> Self {
-        Self::with_extra([0x224ef0460a8e8926, 0xe1cb0fc25f46ea3d], bytes)
-    }
-}
-
-#[repr(C)]
-pub struct StackSizeResponse {
-    revision: u64,
-}
-
-// ---------------------------------------------------------------------------
 // HHDM (higher half direct map)
 
 pub type HhdmRequest = Request<HhdmResponse>;
