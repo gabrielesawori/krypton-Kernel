@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 const KERNEL_PACKAGE: &str = "krypton";
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 /// Crate yang dikompilasi untuk target bare-metal, jadi juga dicek clippy untuk target itu.
-const KERNEL_CRATES: &[&str] = &["krypton", "acpi", "arch", "console", "ktest", "mm"];
+const KERNEL_CRATES: &[&str] = &[
+    "krypton", "acpi", "arch", "console", "kasync", "ktest", "mm",
+];
 
 const LIMINE_VERSION: &str = "11.4.1";
 const LIMINE_REPO: &str = "https://github.com/Limine-Bootloader/Limine.git";
@@ -35,7 +37,7 @@ Commands:
   build    Build the kernel
   image    Build the kernel and a bootable ISO (BIOS + UEFI)
   run      Build the ISO and boot it in QEMU
-  test     Run host unit tests, then in-kernel tests in QEMU
+  test     Run host unit tests and loom model checks, then in-kernel tests in QEMU
   check    Run rustfmt and clippy on host and kernel crates
   gdb      Attach GDB to a kernel started with `run --gdb`
 
@@ -49,7 +51,7 @@ Options:
   --gdb           Start QEMU paused, waiting for GDB on localhost:1234
   --headless      Do not open a QEMU window; serial output only
   --no-kvm        Do not use KVM even when it is available
-  --skip-host     test: skip host unit tests
+  --skip-host     test: skip host unit tests and loom model checks
 
 Environment:
   KRYPTON_OVMF_CODE, KRYPTON_OVMF_VARS   Paths to the OVMF firmware files";
@@ -313,6 +315,18 @@ fn test(paths: &Paths, opts: &Options) -> Result {
         let mut cmd = cargo(paths, "test");
         cmd.args(["--workspace", "--exclude", KERNEL_PACKAGE]);
         exec(&mut cmd)?;
+
+        eprintln!("==> loom model checks (kasync)");
+        let mut loom = cargo(paths, "test");
+        loom.args(["--package", "kasync", "--release", "--lib"])
+            .env("RUSTFLAGS", "--cfg loom")
+            // Tanpa batas, jumlah urutan yang dijelajahi meledak. Bug urutan
+            // memori biasanya hanya butuh satu-dua perpindahan thread.
+            .env("LOOM_MAX_PREEMPTIONS", "3")
+            // `--cfg loom` mengubah semua flag kompilasi; direktori terpisah
+            // menjaga cache build biasa tetap utuh.
+            .env("CARGO_TARGET_DIR", paths.root.join("target").join("loom"));
+        exec(&mut loom)?;
     }
 
     let iso = build_image(paths, opts, true)?;

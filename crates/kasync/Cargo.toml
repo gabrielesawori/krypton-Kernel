@@ -1,0 +1,19 @@
+[package]
+name = "kasync"
+description = "Krypton async runtime: tasks, executor, timers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+log.workspace = true
+
+# Model checker untuk kode konkuren; hanya ikut dikompilasi dengan
+# `--cfg loom`, tidak pernah masuk ke kernel.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints]
+workspace = true

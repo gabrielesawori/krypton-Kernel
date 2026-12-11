@@ -15,6 +15,7 @@ mod mm;
 mod panic;
 mod platform;
 mod sync;
+mod tasks;
 mod time;
 mod trap;
 mod units;
@@ -80,14 +81,10 @@ extern "C" fn kernel_main() -> ! {
     ktest_runner::run();
 
     #[cfg(not(feature = "ktest"))]
-    idle()
-}
-
-/// Belum ada scheduler: CPU menunggu interrupt berikutnya, selamanya.
-#[cfg(not(feature = "ktest"))]
-fn idle() -> ! {
-    log::info!("boot complete; nothing to run yet, idling");
-    loop {
-        arch::cpu::enable_interrupts_and_halt();
+    {
+        tasks::spawn(async {
+            log::info!("boot complete; executor running, no other tasks yet");
+        });
+        tasks::run()
     }
 }

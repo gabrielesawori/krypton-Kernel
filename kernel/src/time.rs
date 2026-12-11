@@ -209,6 +209,21 @@ pub fn uptime() -> Duration {
     Duration::from_nanos(nanos)
 }
 
+/// Mengubah selisih TSC menjadi nanodetik, memakai frekuensi hasil
+/// kalibrasi.
+#[cfg(feature = "ktest")]
+pub fn tsc_to_nanos(cycles: u64) -> u64 {
+    let clock = CLOCK.get().expect("time not initialized");
+    scale(cycles, NANOS_PER_SECOND, clock.tsc_hz)
+}
+
+/// HPET yang dipakai sebagai jam rujukan, untuk tes yang perlu memicu
+/// interrupt perangkat.
+#[cfg(feature = "ktest")]
+pub fn hpet() -> Option<&'static Hpet> {
+    CLOCK.get()?.hpet.as_ref()
+}
+
 /// Menunggu sampai `done` benar, paling lama `ticks` detak timer. Butuh
 /// interrupt menyala.
 #[cfg(feature = "ktest")]

@@ -31,6 +31,13 @@ dan advisory keamanan dependensi.
 
 - Logika murni (parser, algoritma, struktur data) ditaruh di crate yang bisa
   dikompilasi di host, lalu diuji dengan `#[test]` biasa.
+- Kode konkuren di `crates/kasync` (atomik, struktur lock-free) juga diuji
+  dengan [loom](https://github.com/tokio-rs/loom), yang menjelajahi semua
+  urutan eksekusi antar thread. Tes loom ditaruh di modul
+  `#[cfg(all(test, loom))]`, dan modul yang diuji memakai atomik dari
+  `crate::sync`. `cargo xtask test` menjalankannya; untuk menjalankan
+  sendiri:
+  `LOOM_MAX_PREEMPTIONS=3 RUSTFLAGS="--cfg loom" cargo test -p kasync --release --lib`.
 - Kode yang butuh hardware atau lingkungan kernel diuji dengan makro
   `ktest!`. Di crate selain `kernel`, taruh tes di balik fitur `ktest` milik
   crate itu, lalu aktifkan dari fitur `ktest` di `kernel/Cargo.toml` (contoh:

@@ -236,6 +236,18 @@ kernel menghasilkan laporan yang jelas, dan interrupt timer berjalan stabil.
 
 ### v0.2: Inti async ⭐
 
+**Progres:** crate `kasync` sudah berisi task (satu alokasi per task),
+executor dengan inbox lock-free dan antrean lokal per gelombang, timer wheel
+hierarkis, `sleep`/`sleep_until`/`timeout`, `yield_now`, `join`/`select`,
+budget kooperatif, watchdog poll lambat, `IrqSignal` dari interrupt ke task,
+dan task dump. Kernel menjalankan semua pekerjaan di executor dan tidur
+dengan `hlt` saat tidak ada yang siap. Ketiga kriteria selesai sudah
+terpenuhi: 100.000 task berjalan bersamaan, tes loom untuk state task, run
+queue, dan `AtomicWaker` lulus di host (loom sempat menemukan bug wake yang
+hilang), dan latensi wake dari IRQ tercatat sebagai baseline di
+[`docs/design/async-model.md`](docs/design/async-model.md). Berikutnya:
+primitif sync async.
+
 **Cakupan:** `kasync` (task, waker, executor single-core, timer wheel, `sleep`,
 `yield_now`, `select`/`join`, budget kooperatif); primitif sync async; jalur
 dari IRQ ke `wake()`; alat debug "task dump" (daftar task beserta lokasi

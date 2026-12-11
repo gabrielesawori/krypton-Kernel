@@ -12,9 +12,10 @@ sebuah *future*.
 > page untuk stack), menyediakan heap kernel (slab) untuk `Box`/`Vec`/`String`,
 > membaca tabel ACPI, menyalakan APIC, menjalankan timer 1000 Hz yang
 > dikalibrasi terhadap HPET, dan menampilkan log di layar lewat konsol
-> framebuffer. Setelah itu kernel menunggu interrupt, karena belum ada yang
-> dijalankan. Berikutnya v0.2: inti async. Rencana lengkap menuju v1.0 ada di
-> [ROADMAP.md](ROADMAP.md).
+> framebuffer. Sejak v0.2, pekerjaan kernel berjalan sebagai task async di
+> executor `kasync` (lihat [model async](docs/design/async-model.md)), dan
+> CPU tidur dengan `hlt` saat tidak ada yang siap. Rencana lengkap menuju
+> v1.0 ada di [ROADMAP.md](ROADMAP.md).
 
 ## Kebutuhan
 
@@ -58,6 +59,7 @@ Jalankan `cargo xtask help` untuk semua opsi.
 | `crates/arch/` | Lapisan abstraksi hardware; satu-satunya tempat kode khusus arsitektur |
 | `crates/mm/` | Tipe alamat, buddy frame allocator, heap slab, dan stack dengan guard page; diuji di host |
 | `crates/console/` | Konsol teks di atas framebuffer, dengan font Spleen 8x16; diuji di host |
+| `crates/kasync/` | Runtime async kernel: task, executor, timer wheel, `sleep`/`timeout`, task dump; diuji di host dan dengan loom |
 | `crates/ktest/` | Registri tes in-kernel (makro `ktest!`) |
 | `xtask/` | Alat build: kernel, image ISO, QEMU, tes |
 | `ROADMAP.md` | Visi, desain async, dan milestone menuju v1.0 |
