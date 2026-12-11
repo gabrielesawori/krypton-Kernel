@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "acpi"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "arch"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "ktest",
  "mm",
@@ -16,11 +16,11 @@ dependencies = [
 
 [[package]]
 name = "console"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "krypton"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "acpi",
  "arch",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "ktest"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "log"
@@ -42,8 +42,8 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mm"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "xtask"
-version = "0.0.1"
+version = "0.1.0"
