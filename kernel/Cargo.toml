@@ -1,0 +1,26 @@
+[package]
+name = "krypton"
+description = "Krypton Kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "krypton"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# Membangun kernel yang menjalankan tes in-kernel lalu mematikan QEMU.
+ktest = []
+
+[dependencies]
+arch.workspace = true
+ktest.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

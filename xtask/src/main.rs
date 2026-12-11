@@ -1,0 +1,652 @@
+//! `cargo xtask`: alat build Krypton.
+//!
+//! Membangun kernel, membuat image ISO bootable (BIOS dan UEFI) dengan Limine,
+//! menjalankan QEMU, dan menjalankan semua tes. Sengaja hanya memakai `std`
+//! supaya cepat dikompilasi dan tidak menambah dependensi.
+
+use std::env;
+use std::fmt;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const KERNEL_PACKAGE: &str = "krypton";
+const KERNEL_TARGET: &str = "x86_64-unknown-none";
+/// Crate yang dikompilasi untuk target bare-metal, jadi juga dicek clippy untuk target itu.
+const KERNEL_CRATES: &[&str] = &["krypton", "arch", "ktest"];
+
+const LIMINE_VERSION: &str = "11.4.1";
+const LIMINE_REPO: &str = "https://github.com/Limine-Bootloader/Limine.git";
+/// Commit dari tag `v11.4.1-binary`. Hasil clone diverifikasi terhadap hash
+/// ini supaya tag yang dipindah tidak diam-diam mengganti bootloader.
+const LIMINE_COMMIT: &str = "5be26a73d7b7b4d4477d18be94e1d16e615adf56";
+
+/// Status keluar QEMU saat kernel menulis 0x10 ke isa-debug-exit.
+const QEMU_EXIT_SUCCESS: i32 = (0x10 << 1) | 1;
+const TEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+const USAGE: &str = "\
+Usage: cargo xtask <command> [options]
+
+Commands:
+  build    Build the kernel
+  image    Build the kernel and a bootable ISO (BIOS + UEFI)
+  run      Build the ISO and boot it in QEMU
+  test     Run host unit tests, then in-kernel tests in QEMU
+  check    Run rustfmt and clippy on host and kernel crates
+  gdb      Attach GDB to a kernel started with `run --gdb`
+
+Options:
+  --release       Build with optimizations
+  --bios          Boot with legacy BIOS firmware
+  --uefi          Boot with UEFI firmware (OVMF)
+                  (`run` defaults to UEFI; `test` runs both unless one is given)
+  --smp <n>       Number of CPUs (default: 2)
+  --mem <size>    Guest memory, e.g. 512M or 2G (default: 512M)
+  --gdb           Start QEMU paused, waiting for GDB on localhost:1234
+  --headless      Do not open a QEMU window; serial output only
+  --no-kvm        Do not use KVM even when it is available
+  --skip-host     test: skip host unit tests
+
+Environment:
+  KRYPTON_OVMF_CODE, KRYPTON_OVMF_VARS   Paths to the OVMF firmware files";
+
+type Result<T = (), E = String> = std::result::Result<T, E>;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("xtask: error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result {
+    let Some((command, rest)) = args.split_first() else {
+        return Err(format!("missing command\n\n{USAGE}"));
+    };
+    let opts = Options::parse(rest)?;
+    let paths = Paths::new()?;
+
+    match command.as_str() {
+        "build" => build_kernel(&paths, &opts, false).map(drop),
+        "image" => build_image(&paths, &opts, false).map(drop),
+        "run" => run_qemu(&paths, &opts),
+        "test" => test(&paths, &opts),
+        "check" => check(&paths),
+        "gdb" => gdb(&paths, &opts),
+        "help" | "-h" | "--help" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opsi dan path
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Firmware {
+    Bios,
+    Uefi,
+}
+
+impl fmt::Display for Firmware {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Firmware::Bios => "BIOS",
+            Firmware::Uefi => "UEFI",
+        })
+    }
+}
+
+struct Options {
+    release: bool,
+    firmware: Option<Firmware>,
+    smp: u32,
+    memory: String,
+    gdb: bool,
+    headless: bool,
+    kvm: bool,
+    skip_host: bool,
+}
+
+impl Options {
+    fn parse(args: &[String]) -> Result<Self> {
+        let mut opts = Options {
+            release: false,
+            firmware: None,
+            smp: 2,
+            memory: "512M".to_owned(),
+            gdb: false,
+            headless: false,
+            kvm: true,
+            skip_host: false,
+        };
+
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--release" => opts.release = true,
+                "--bios" => opts.set_firmware(Firmware::Bios)?,
+                "--uefi" => opts.set_firmware(Firmware::Uefi)?,
+                "--smp" => {
+                    let value = option_value(&mut args, "--smp")?;
+                    opts.smp =
+                        value.parse().ok().filter(|&n| n >= 1).ok_or_else(|| {
+                            format!("--smp expects a positive number, got `{value}`")
+                        })?;
+                }
+                "--mem" => opts.memory = option_value(&mut args, "--mem")?.to_owned(),
+                "--gdb" => opts.gdb = true,
+                "--headless" => opts.headless = true,
+                "--no-kvm" => opts.kvm = false,
+                "--skip-host" => opts.skip_host = true,
+                other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
+            }
+        }
+        Ok(opts)
+    }
+
+    fn set_firmware(&mut self, firmware: Firmware) -> Result {
+        match self.firmware {
+            Some(existing) if existing != firmware => {
+                Err("--bios and --uefi cannot be combined".to_owned())
+            }
+            _ => {
+                self.firmware = Some(firmware);
+                Ok(())
+            }
+        }
+    }
+
+    fn profile_dir(&self) -> &'static str {
+        if self.release { "release" } else { "debug" }
+    }
+}
+
+fn option_value<'a>(args: &mut impl Iterator<Item = &'a String>, name: &str) -> Result<&'a str> {
+    args.next()
+        .map(String::as_str)
+        .ok_or_else(|| format!("{name} expects a value"))
+}
+
+struct Paths {
+    /// Root workspace.
+    root: PathBuf,
+    /// Direktori output cargo.
+    target: PathBuf,
+    /// Direktori untuk image, Limine, dan file sementara QEMU.
+    build: PathBuf,
+}
+
+impl Paths {
+    fn new() -> Result<Self> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .ok_or("xtask must live inside the workspace")?
+            .to_path_buf();
+        let target = match env::var_os("CARGO_TARGET_DIR") {
+            Some(dir) => {
+                let dir = PathBuf::from(dir);
+                if dir.is_absolute() {
+                    dir
+                } else {
+                    env::current_dir()
+                        .map_err(|e| format!("current dir: {e}"))?
+                        .join(dir)
+                }
+            }
+            None => root.join("target"),
+        };
+        let build = root.join("build");
+        Ok(Paths {
+            root,
+            target,
+            build,
+        })
+    }
+
+    fn kernel(&self, opts: &Options) -> PathBuf {
+        self.target
+            .join(KERNEL_TARGET)
+            .join(opts.profile_dir())
+            .join(KERNEL_PACKAGE)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Perintah
+
+fn build_kernel(paths: &Paths, opts: &Options, ktest: bool) -> Result<PathBuf> {
+    let mut cmd = cargo(paths, "build");
+    cmd.args(["--package", KERNEL_PACKAGE, "--target", KERNEL_TARGET]);
+    if opts.release {
+        cmd.arg("--release");
+    }
+    if ktest {
+        cmd.args(["--features", "ktest"]);
+    }
+    exec(&mut cmd)?;
+    Ok(paths.kernel(opts))
+}
+
+/// Membangun image ISO hibrida yang bisa di-boot lewat BIOS maupun UEFI.
+fn build_image(paths: &Paths, opts: &Options, ktest: bool) -> Result<PathBuf> {
+    let kernel = build_kernel(paths, opts, ktest)?;
+    let limine = ensure_limine(paths)?;
+
+    let name = if ktest { "krypton-ktest" } else { "krypton" };
+    let iso_root = paths.build.join(format!("{name}-iso"));
+    let iso = paths.build.join(format!("{name}.iso"));
+
+    remove_dir_all_if_exists(&iso_root)?;
+    let boot_dir = iso_root.join("boot");
+    let limine_dir = boot_dir.join("limine");
+    let efi_dir = iso_root.join("EFI").join("BOOT");
+    create_dir_all(&limine_dir)?;
+    create_dir_all(&efi_dir)?;
+
+    copy(&kernel, &boot_dir.join("krypton"))?;
+    copy(
+        &paths.root.join("kernel").join("limine.conf"),
+        &limine_dir.join("limine.conf"),
+    )?;
+    for file in [
+        "limine-bios.sys",
+        "limine-bios-cd.bin",
+        "limine-uefi-cd.bin",
+    ] {
+        copy(&limine.join(file), &limine_dir.join(file))?;
+    }
+    for file in ["BOOTX64.EFI", "BOOTIA32.EFI"] {
+        copy(&limine.join(file), &efi_dir.join(file))?;
+    }
+
+    let mut xorriso = Command::new("xorriso");
+    xorriso
+        .args(["-as", "mkisofs", "-quiet", "-R", "-r", "-J"])
+        .args(["-b", "boot/limine/limine-bios-cd.bin"])
+        .args(["-no-emul-boot", "-boot-load-size", "4", "-boot-info-table"])
+        .args(["-hfsplus", "-apm-block-size", "2048"])
+        .args(["--efi-boot", "boot/limine/limine-uefi-cd.bin"])
+        .args([
+            "-efi-boot-part",
+            "--efi-boot-image",
+            "--protective-msdos-label",
+        ])
+        .arg(&iso_root)
+        .arg("-o")
+        .arg(&iso);
+    exec(&mut xorriso)?;
+    exec(
+        Command::new(limine.join("limine"))
+            .args(["bios-install", "--quiet"])
+            .arg(&iso),
+    )?;
+
+    eprintln!("image: {}", iso.display());
+    Ok(iso)
+}
+
+fn run_qemu(paths: &Paths, opts: &Options) -> Result {
+    let iso = build_image(paths, opts, false)?;
+    let firmware = opts.firmware.unwrap_or(Firmware::Uefi);
+    let mut qemu = qemu_command(paths, opts, &iso, firmware, false)?;
+    if opts.gdb {
+        let release = if opts.release { " --release" } else { "" };
+        eprintln!("QEMU is paused; attach with `cargo xtask gdb{release}` in another terminal");
+    }
+    exec(&mut qemu)
+}
+
+fn test(paths: &Paths, opts: &Options) -> Result {
+    if !opts.skip_host {
+        eprintln!("==> host unit tests");
+        let mut cmd = cargo(paths, "test");
+        cmd.args(["--workspace", "--exclude", KERNEL_PACKAGE]);
+        exec(&mut cmd)?;
+    }
+
+    let iso = build_image(paths, opts, true)?;
+    let firmwares = match opts.firmware {
+        Some(firmware) => vec![firmware],
+        None => vec![Firmware::Bios, Firmware::Uefi],
+    };
+    for firmware in firmwares {
+        eprintln!("==> in-kernel tests ({firmware})");
+        let mut qemu = qemu_command(paths, opts, &iso, firmware, true)?;
+        // Tanpa stdin, QEMU tidak mengubah mode terminal.
+        qemu.stdin(Stdio::null());
+        let status = run_with_timeout(&mut qemu, TEST_TIMEOUT)?;
+        match status.code() {
+            Some(QEMU_EXIT_SUCCESS) => eprintln!("==> in-kernel tests passed ({firmware})"),
+            Some(code) => {
+                return Err(format!(
+                    "in-kernel tests failed under {firmware} (QEMU exit status {code})"
+                ));
+            }
+            None => return Err(format!("QEMU was killed by a signal ({status})")),
+        }
+    }
+    Ok(())
+}
+
+fn check(paths: &Paths) -> Result {
+    let mut fmt = cargo(paths, "fmt");
+    fmt.args(["--all", "--check"]);
+    exec(&mut fmt)?;
+
+    let mut host = cargo(paths, "clippy");
+    host.args([
+        "--workspace",
+        "--exclude",
+        KERNEL_PACKAGE,
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ]);
+    exec(&mut host)?;
+
+    for features in [None, Some("krypton/ktest")] {
+        let mut kernel = cargo(paths, "clippy");
+        for krate in KERNEL_CRATES {
+            kernel.args(["--package", krate]);
+        }
+        kernel.args(["--target", KERNEL_TARGET]);
+        if let Some(features) = features {
+            kernel.args(["--features", features]);
+        }
+        kernel.args(["--", "-D", "warnings"]);
+        exec(&mut kernel)?;
+    }
+    Ok(())
+}
+
+fn gdb(paths: &Paths, opts: &Options) -> Result {
+    let kernel = paths.kernel(opts);
+    if !kernel.exists() {
+        return Err("kernel not built yet; start it with `cargo xtask run --gdb` first".to_owned());
+    }
+    let mut gdb = Command::new("gdb");
+    gdb.arg("-q")
+        .arg(&kernel)
+        .args(["-ex", "target remote localhost:1234"]);
+    exec(&mut gdb)
+}
+
+// ---------------------------------------------------------------------------
+// Limine, QEMU, dan firmware
+
+/// Mengunduh dan menyiapkan Limine (sekali saja; hasilnya disimpan di `build/`).
+fn ensure_limine(paths: &Paths) -> Result<PathBuf> {
+    let dir = paths.build.join(format!("limine-{LIMINE_VERSION}"));
+    if dir.join("limine").exists() {
+        return Ok(dir);
+    }
+
+    if !dir.join("Makefile").exists() {
+        remove_dir_all_if_exists(&dir)?;
+        create_dir_all(&paths.build)?;
+        let mut clone = Command::new("git");
+        clone
+            .args(["clone", "--quiet", "--depth=1", "--branch"])
+            .arg(format!("v{LIMINE_VERSION}-binary"))
+            .arg(LIMINE_REPO)
+            .arg(&dir);
+        exec(&mut clone)?;
+
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .map_err(|e| spawn_error("git", &e))?;
+        let commit = String::from_utf8_lossy(&output.stdout);
+        if commit.trim() != LIMINE_COMMIT {
+            remove_dir_all_if_exists(&dir)?;
+            return Err(format!(
+                "Limine v{LIMINE_VERSION} checkout is at commit {}, expected {LIMINE_COMMIT}; \
+                 refusing to use it",
+                commit.trim()
+            ));
+        }
+    }
+
+    // Membangun utilitas host `limine` (dipakai untuk `bios-install`).
+    let mut make = Command::new("make");
+    make.arg("--quiet").arg("-C").arg(&dir);
+    exec(&mut make)?;
+    Ok(dir)
+}
+
+fn qemu_command(
+    paths: &Paths,
+    opts: &Options,
+    iso: &Path,
+    firmware: Firmware,
+    test: bool,
+) -> Result<Command> {
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-m", &opts.memory])
+        .args(["-smp", &opts.smp.to_string()])
+        .args(["-serial", "stdio", "-no-reboot"])
+        .arg("-cdrom")
+        .arg(iso);
+
+    // KVM jauh lebih cepat, tapi breakpoint GDB lebih andal di TCG.
+    if opts.kvm && !opts.gdb && kvm_available() {
+        qemu.args(["-accel", "kvm", "-cpu", "host"]);
+    } else {
+        qemu.args(["-accel", "tcg", "-cpu", "max"]);
+    }
+
+    if firmware == Firmware::Uefi {
+        let (code, vars_template) = find_ovmf()?;
+        // Setiap jalan memakai salinan VARS yang bersih.
+        let name = if test {
+            "ovmf-vars-ktest.fd"
+        } else {
+            "ovmf-vars.fd"
+        };
+        let vars = paths.build.join(name);
+        copy(&vars_template, &vars)?;
+        qemu.arg("-drive")
+            .arg(format!(
+                "if=pflash,format=raw,unit=0,readonly=on,file={}",
+                code.display()
+            ))
+            .arg("-drive")
+            .arg(format!(
+                "if=pflash,format=raw,unit=1,file={}",
+                vars.display()
+            ));
+    }
+
+    if test || opts.headless {
+        qemu.args(["-display", "none"]);
+    }
+    if test {
+        qemu.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
+    }
+    if opts.gdb {
+        qemu.args(["-s", "-S"]);
+    }
+    Ok(qemu)
+}
+
+fn kvm_available() -> bool {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
+}
+
+/// Mencari firmware OVMF (UEFI untuk QEMU) di lokasi umum distro Linux.
+fn find_ovmf() -> Result<(PathBuf, PathBuf)> {
+    if let (Some(code), Some(vars)) = (
+        env::var_os("KRYPTON_OVMF_CODE"),
+        env::var_os("KRYPTON_OVMF_VARS"),
+    ) {
+        return Ok((code.into(), vars.into()));
+    }
+
+    const CANDIDATES: &[(&str, &str)] = &[
+        // Debian, Ubuntu
+        (
+            "/usr/share/OVMF/OVMF_CODE_4M.fd",
+            "/usr/share/OVMF/OVMF_VARS_4M.fd",
+        ),
+        // Fedora
+        (
+            "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+            "/usr/share/edk2/ovmf/OVMF_VARS.fd",
+        ),
+        // Arch Linux
+        (
+            "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+            "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+        ),
+        // Lainnya
+        (
+            "/usr/share/OVMF/OVMF_CODE.fd",
+            "/usr/share/OVMF/OVMF_VARS.fd",
+        ),
+    ];
+    CANDIDATES
+        .iter()
+        .map(|&(code, vars)| (PathBuf::from(code), PathBuf::from(vars)))
+        .find(|(code, vars)| code.exists() && vars.exists())
+        .ok_or_else(|| {
+            "OVMF (UEFI firmware for QEMU) not found; install it \
+             (Fedora: `sudo dnf install edk2-ovmf`, Debian/Ubuntu: `sudo apt install ovmf`) \
+             or set KRYPTON_OVMF_CODE and KRYPTON_OVMF_VARS"
+                .to_owned()
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Utilitas proses dan filesystem
+
+fn cargo(paths: &Paths, subcommand: &str) -> Command {
+    let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.arg(subcommand)
+        .arg("--manifest-path")
+        .arg(paths.root.join("Cargo.toml"));
+    cmd
+}
+
+fn exec(cmd: &mut Command) -> Result {
+    eprintln!("$ {}", CommandLine(cmd));
+    let status = cmd
+        .status()
+        .map_err(|e| spawn_error(&program_name(cmd), &e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("`{}` failed ({status})", program_name(cmd)))
+    }
+}
+
+fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<ExitStatus> {
+    eprintln!("$ {}", CommandLine(cmd));
+    let program = program_name(cmd);
+    let mut child = cmd.spawn().map_err(|e| spawn_error(&program, &e))?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("waiting for {program}: {e}"))?
+        {
+            return Ok(status);
+        }
+        if start.elapsed() > timeout {
+            // Proses mungkin sudah keluar sendiri di antara dua pemeriksaan.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "`{program}` timed out after {} s",
+                timeout.as_secs()
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn program_name(cmd: &Command) -> String {
+    let program = Path::new(cmd.get_program());
+    program
+        .file_name()
+        .unwrap_or(program.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn spawn_error(program: &str, error: &io::Error) -> String {
+    if error.kind() != ErrorKind::NotFound {
+        return format!("failed to start `{program}`: {error}");
+    }
+    let hint = match program {
+        "xorriso" => {
+            "install it (Fedora: `sudo dnf install xorriso`, Debian/Ubuntu: `sudo apt install xorriso`)"
+        }
+        "qemu-system-x86_64" => {
+            "install QEMU (Fedora: `sudo dnf install qemu-system-x86`, \
+             Debian/Ubuntu: `sudo apt install qemu-system-x86`)"
+        }
+        _ => "make sure it is installed and on PATH",
+    };
+    format!("`{program}` not found; {hint}")
+}
+
+/// Menampilkan perintah seperti yang akan diketik di shell.
+struct CommandLine<'a>(&'a Command);
+
+impl fmt::Display for CommandLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let program = self.0.get_program().to_string_lossy();
+        let program = if program.ends_with("cargo") {
+            "cargo".into()
+        } else {
+            program
+        };
+        write!(f, "{program}")?;
+        for arg in self.0.get_args() {
+            let arg = arg.to_string_lossy();
+            if arg.contains(' ') {
+                write!(f, " '{arg}'")?
+            } else {
+                write!(f, " {arg}")?
+            }
+        }
+        Ok(())
+    }
+}
+
+fn create_dir_all(path: &Path) -> Result {
+    fs::create_dir_all(path).map_err(|e| format!("creating {}: {e}", path.display()))
+}
+
+fn remove_dir_all_if_exists(path: &Path) -> Result {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(format!("removing {}: {e}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn copy(from: &Path, to: &Path) -> Result {
+    fs::copy(from, to)
+        .map(drop)
+        .map_err(|e| format!("copying {} to {}: {e}", from.display(), to.display()))
+}

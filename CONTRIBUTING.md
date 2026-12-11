@@ -1,0 +1,53 @@
+# Berkontribusi ke Krypton
+
+Terima kasih sudah tertarik! Baca [ROADMAP.md](ROADMAP.md) dulu, terutama §4
+(model async) dan §9 (praktik engineering).
+
+## Sebelum mengirim perubahan
+
+```sh
+cargo xtask check   # rustfmt + clippy, semua peringatan dianggap error
+cargo xtask test    # tes host + tes in-kernel di QEMU (BIOS dan UEFI)
+```
+
+CI menjalankan perintah yang sama, ditambah `cargo deny check` untuk lisensi
+dan advisory keamanan dependensi.
+
+## Aturan kode
+
+- **`unsafe`**: setiap blok `unsafe` wajib diawali komentar `// SAFETY:` yang
+  menjelaskan kenapa blok itu aman, dan setiap `unsafe fn` publik wajib punya
+  bagian `# Safety` di dokumentasinya. Clippy menegakkan aturan ini.
+- **Kode khusus arsitektur** (inline assembly, register CPU, port I/O) hanya
+  boleh ada di `crates/arch`.
+- **Dependensi baru** harus berlisensi kompatibel dengan MIT (lihat
+  `deny.toml`), dan alasannya ditulis di deskripsi perubahan. Kode GPL tidak
+  boleh masuk ke kernel.
+- **Bahasa**: komentar dan dokumen ditulis dalam bahasa Indonesia. Nama di
+  kode, pesan log, dan teks yang tampil di program ditulis dalam bahasa
+  Inggris.
+
+## Menulis tes
+
+- Logika murni (parser, algoritma, struktur data) ditaruh di crate yang bisa
+  dikompilasi di host, lalu diuji dengan `#[test]` biasa.
+- Kode yang butuh hardware atau lingkungan kernel diuji dengan makro
+  `ktest!`. Untuk saat ini tes in-kernel harus berada di crate `kernel`.
+
+```rust
+#[cfg(feature = "ktest")]
+mod tests {
+    ktest::ktest! {
+        fn something_works() {
+            assert_eq!(1 + 1, 2);
+        }
+    }
+}
+```
+
+Tes dianggap gagal jika ia panic.
+
+## Lisensi
+
+Dengan mengirim kontribusi, kamu setuju kontribusi itu dirilis di bawah lisensi
+MIT proyek ini.

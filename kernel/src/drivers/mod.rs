@@ -1,0 +1,6 @@
+//! Driver perangkat.
+//!
+//! Driver akan dipindah ke crate sendiri di `crates/drivers/` begitu jumlahnya
+//! bertambah (lihat ROADMAP §5).
+
+pub mod uart16550;

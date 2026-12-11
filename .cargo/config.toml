@@ -1,0 +1,7 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+[target.x86_64-unknown-none]
+# Kernel ditautkan di alamat tetap (higher half, lihat kernel/linker-x86_64.ld),
+# jadi tidak perlu kode position-independent.
+rustflags = ["-C", "relocation-model=static"]

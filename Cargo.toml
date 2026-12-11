@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["kernel", "crates/arch", "crates/ktest", "xtask"]
+# `cargo build` di root hanya membangun alat host. Kernel dibangun lewat `cargo xtask`.
+default-members = ["xtask"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+rust-version = "1.98"
+
+[workspace.dependencies]
+arch = { path = "crates/arch" }
+ktest = { path = "crates/ktest" }
+log = { version = "0.4", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
