@@ -74,6 +74,37 @@ pub unsafe fn read_msr(msr: u32) -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
 
+/// Menulis model-specific register.
+///
+/// # Safety
+///
+/// `msr` harus MSR yang ada di CPU ini, dan `value` harus nilai yang sah
+/// untuknya. Banyak MSR mengubah perilaku CPU secara langsung.
+pub unsafe fn write_msr(msr: u32, value: u64) {
+    // SAFETY: dijamin oleh pemanggil. Tanpa `nomem`, penulisan ini juga
+    // menjadi compiler barrier, karena MSR seperti EOI x2APIC punya efek
+    // samping yang harus berurutan dengan akses memori di sekitarnya.
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Time Stamp Counter.
+pub fn rdtsc() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: `rdtsc` hanya membaca counter; kernel tidak menyalakan CR4.TSD.
+    unsafe {
+        asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags))
+    };
+    u64::from(high) << 32 | u64::from(low)
+}
+
 const MSR_EFER: u32 = 0xc000_0080;
 
 /// EFER: register fitur mode 64-bit (NX, syscall).

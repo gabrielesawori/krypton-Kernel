@@ -1,9 +1,13 @@
 //! Dukungan x86_64.
 
+pub mod apic;
 pub mod cpu;
+pub mod cpuid;
 pub mod gdt;
 pub mod idt;
+pub mod ioapic;
 pub mod paging;
+pub mod pic;
 pub mod port;
 pub mod registers;
 pub mod trap;

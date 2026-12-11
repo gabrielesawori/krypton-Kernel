@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "crates/arch", "crates/ktest", "crates/mm", "xtask"]
+members = ["kernel", "crates/acpi", "crates/arch", "crates/ktest", "crates/mm", "xtask"]
 # `cargo build` di root hanya membangun alat host. Kernel dibangun lewat `cargo xtask`.
 default-members = ["xtask"]
 
@@ -11,6 +11,7 @@ license = "MIT"
 rust-version = "1.98"
 
 [workspace.dependencies]
+acpi = { path = "crates/acpi" }
 arch = { path = "crates/arch" }
 ktest = { path = "crates/ktest" }
 mm = { path = "crates/mm" }

@@ -9,10 +9,13 @@ extern crate alloc;
 
 mod boot;
 mod drivers;
+mod irq;
 mod logger;
 mod mm;
 mod panic;
+mod platform;
 mod sync;
+mod time;
 mod trap;
 mod units;
 
@@ -56,6 +59,12 @@ extern "C" fn kernel_main() -> ! {
     boot_info.log_summary();
     mm::init(&boot_info);
 
+    let platform = platform::init(&boot_info);
+    irq::init(platform.madt.as_ref());
+    time::init(platform.hpet.as_ref());
+    arch::cpu::enable_interrupts();
+    log::debug!("interrupts enabled");
+
     #[cfg(feature = "ktest")]
     ktest_runner::run();
 
@@ -63,9 +72,11 @@ extern "C" fn kernel_main() -> ! {
     idle()
 }
 
-/// Belum ada scheduler: berhenti setelah boot selesai.
+/// Belum ada scheduler: CPU menunggu interrupt berikutnya, selamanya.
 #[cfg(not(feature = "ktest"))]
 fn idle() -> ! {
-    log::info!("boot complete; nothing to run yet, halting");
-    arch::cpu::halt_forever()
+    log::info!("boot complete; nothing to run yet, idling");
+    loop {
+        arch::cpu::enable_interrupts_and_halt();
+    }
 }

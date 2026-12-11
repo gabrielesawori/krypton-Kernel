@@ -79,6 +79,29 @@ pub(super) fn init(boot_info: &BootInfo) {
     *KERNEL_PAGE_TABLE.lock() = Some(mapper);
 }
 
+/// Memetakan region baru di page table kernel.
+pub(super) fn map_range(
+    virt: VirtAddr,
+    phys: PhysAddr,
+    len: u64,
+    flags: PageFlags,
+) -> Result<(), paging::MapError> {
+    KERNEL_PAGE_TABLE
+        .lock()
+        .as_mut()
+        .expect("paging not initialized")
+        .map_range(virt, phys, len, flags)
+}
+
+/// Terjemahan `virt` di page table kernel.
+pub(super) fn translate(virt: VirtAddr) -> Option<paging::Translation> {
+    KERNEL_PAGE_TABLE
+        .lock()
+        .as_ref()
+        .expect("paging not initialized")
+        .translate(virt)
+}
+
 /// Memetakan semua RAM ke direct map. Region yang bersebelahan digabung
 /// supaya bisa memakai halaman besar; lubang (MMIO) tidak pernah dipetakan.
 fn map_direct(mapper: &mut Mapper<KernelMemory>, memory_map: &[&MemmapEntry], hhdm_offset: u64) {
@@ -187,14 +210,6 @@ mod tests {
     use mm::PAGE_SIZE;
 
     use super::*;
-
-    fn translate(virt: VirtAddr) -> Option<paging::Translation> {
-        KERNEL_PAGE_TABLE
-            .lock()
-            .as_ref()
-            .expect("paging initialized")
-            .translate(virt)
-    }
 
     static READ_ONLY_VALUE: u64 = 0x5eed;
     static WRITABLE_VALUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

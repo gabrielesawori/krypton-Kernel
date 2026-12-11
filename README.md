@@ -9,7 +9,9 @@ sebuah *future*.
 > memuat GDT, TSS, dan IDT sendiri, menangani exception dengan dump register,
 > mengelola memori fisik dengan buddy allocator, memakai page table sendiri
 > (direct map, izin per section, guard page untuk stack), menyediakan heap
-> kernel (slab) untuk `Box`/`Vec`/`String`, lalu berhenti. Rencana lengkap menuju v1.0 ada di [ROADMAP.md](ROADMAP.md).
+> kernel (slab) untuk `Box`/`Vec`/`String`, membaca tabel ACPI, menyalakan
+> APIC, dan menjalankan timer 1000 Hz yang dikalibrasi terhadap HPET, lalu
+> menunggu interrupt (belum ada yang dijalankan). Rencana lengkap menuju v1.0 ada di [ROADMAP.md](ROADMAP.md).
 
 ## Kebutuhan
 
@@ -49,6 +51,7 @@ Jalankan `cargo xtask help` untuk semua opsi.
 | Path | Isi |
 |---|---|
 | `kernel/` | Crate biner kernel: entry point, info boot, logger, driver awal |
+| `crates/acpi/` | Parser tabel ACPI (RSDP, XSDT, MADT, HPET); diuji di host |
 | `crates/arch/` | Lapisan abstraksi hardware; satu-satunya tempat kode khusus arsitektur |
 | `crates/mm/` | Tipe alamat, buddy frame allocator, heap slab, dan stack dengan guard page; diuji di host |
 | `crates/ktest/` | Registri tes in-kernel (makro `ktest!`) |

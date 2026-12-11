@@ -167,6 +167,7 @@ krypton/
 ├── LICENSE                 # MIT
 ├── kernel/                 # crate biner: entry, init, perakitan subsistem
 ├── crates/
+│   ├── acpi/               # parser tabel ACPI (RSDP, XSDT, MADT, HPET; bisa diuji di host)
 │   ├── kasync/             # executor, waker, timer, primitif sync (bisa diuji di host)
 │   ├── arch/               # HAL; x86_64 dulu (GDT/IDT, APIC, trap, paging, entry syscall)
 │   ├── mm/                 # frame allocator, page table, VMA, heap, COW
@@ -176,7 +177,7 @@ krypton/
 │   ├── fs/                 # tmpfs, ext2, procfs, devfs, initramfs
 │   ├── block/              # lapisan block async, page cache
 │   ├── net/                # socket, smoltcp, unix socket
-│   ├── drivers/            # pci, acpi, serial, virtio, nvme, ahci, e1000, ps2, fb
+│   ├── drivers/            # pci, serial, virtio, nvme, ahci, e1000, ps2, fb
 │   └── ktest/              # framework tes di dalam kernel
 ├── userland/               # program uji, init, pembuat initramfs
 ├── xtask/                  # cargo xtask build | run | test | image | gdb
@@ -214,7 +215,12 @@ per section (text tidak bisa ditulis, data tidak bisa dieksekusi), dan guard
 page di bawah setiap stack sehingga stack overflow dilaporkan dengan jelas.
 Kernel heap (slab di atas buddy) sudah aktif untuk `Box`, `Vec`, dan
 `String`, dengan deteksi free ganda dan use-after-free; tes stres allocator
-lulus di host dan di kernel. Berikutnya: ACPI, APIC, timer, dan konsol
+lulus di host dan di kernel. Tabel ACPI (MADT, HPET) dibaca oleh crate
+`acpi` yang diuji di host; PIC dimatikan, local APIC (x2APIC atau xAPIC) dan
+I/O APIC aktif, dan IRQ perangkat terbukti sampai ke CPU lewat I/O APIC.
+Timer local APIC dan TSC dikalibrasi terhadap HPET (cadangan: PIT), lalu
+timer berdetak 1000 Hz dan menjadi dasar jam monoton serta cap waktu log.
+`SpinLock` kini mematikan interrupt selama dipegang. Berikutnya: konsol
 framebuffer.
 
 **Cakupan:** GDT, TSS, IDT, dan stub trap (asm); exception handler dengan dump
@@ -262,7 +268,10 @@ procfs dasar; pipe; `openat`, `close`, `getdents64`, `stat`/`fstat`/`newfstatat`
 
 ### v0.5: SMP dan scheduler
 
-**Cakupan:** menyalakan AP (lewat fitur MP dari Limine); executor per CPU dengan
+**Cakupan:** menyalakan AP (lewat fitur MP dari Limine); mengambil kembali
+memori bootloader-reclaimable setelah semua AP pindah ke GDT, IDT, stack, dan
+page table milik kernel (sebelum itu AP masih diparkir Limine di memori
+tersebut); executor per CPU dengan
 work stealing; IPI; TLB shootdown; preemption user lewat timer; time slice dan
 prioritas (`nice`); afinitas CPU dasar; `sched_yield`, `nanosleep`,
 `clock_gettime`; pemeriksa urutan lock (mirip lockdep) di build debug.

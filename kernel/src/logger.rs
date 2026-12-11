@@ -1,4 +1,6 @@
-//! Backend untuk crate `log`: menulis setiap baris log ke COM1.
+//! Backend untuk crate `log`: menulis setiap baris log ke COM1, diawali
+//! waktu sejak boot seperti di Linux (`[    1.234567]`). Sebelum timer
+//! dikalibrasi, waktunya nol.
 
 use core::fmt::Write;
 
@@ -28,11 +30,14 @@ impl Log for KernelLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
+        let uptime = crate::time::uptime();
         if let Some(uart) = SERIAL.lock().as_mut() {
             // Kegagalan menulis log tidak bisa dilaporkan ke mana pun.
             let _ = writeln!(
                 uart,
-                "[{:<5}] {}: {}",
+                "[{:5}.{:06}] [{:<5}] {}: {}",
+                uptime.as_secs(),
+                uptime.subsec_micros(),
                 record.level(),
                 record.target(),
                 record.args()

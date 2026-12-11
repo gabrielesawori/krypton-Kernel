@@ -415,7 +415,7 @@ pub struct RsdpResponse {
 }
 
 impl RsdpResponse {
-    /// Alamat virtual (HHDM) tabel RSDP.
+    /// Alamat tabel RSDP. Limine (base revision 6) memberi alamat di HHDM.
     pub fn address(&self) -> *const u8 {
         self.address
     }

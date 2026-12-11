@@ -11,6 +11,8 @@ use self::limine::{
     MemmapResponse, MpRequest, RequestsEndMarker, RequestsStartMarker, RsdpRequest,
 };
 pub use self::limine::{ExecutableAddressResponse, MemmapEntry, MemoryKind};
+use ::mm::PhysAddr;
+
 use crate::units::Bytes;
 
 /// Base revision Limine yang dipakai Krypton.
@@ -67,6 +69,8 @@ pub struct BootInfo {
     pub memory_map: &'static MemmapResponse,
     /// Lokasi fisik dan virtual image kernel.
     pub executable: &'static ExecutableAddressResponse,
+    /// Alamat fisik RSDP ACPI, jika firmware menyediakannya.
+    pub rsdp: Option<PhysAddr>,
 }
 
 impl BootInfo {
@@ -83,15 +87,25 @@ impl BootInfo {
             );
         }
 
+        let hhdm_offset = HHDM.response().expect("no HHDM response").offset();
+        // Limine memberi alamat RSDP di direct map (HHDM). Alamat di bawah
+        // offset HHDM diperlakukan sebagai alamat fisik, untuk berjaga-jaga
+        // jika perilaku ini berubah.
+        let rsdp = RSDP.response().map(|r| {
+            let address = r.address() as u64;
+            PhysAddr::new(address.checked_sub(hhdm_offset).unwrap_or(address))
+        });
+
         Self {
             bootloader: BOOTLOADER_INFO
                 .response()
                 .expect("no bootloader info response"),
-            hhdm_offset: HHDM.response().expect("no HHDM response").offset(),
+            hhdm_offset,
             memory_map: MEMMAP.response().expect("no memory map response"),
             executable: EXECUTABLE_ADDRESS
                 .response()
                 .expect("no executable address response"),
+            rsdp,
         }
     }
 
@@ -141,8 +155,8 @@ impl BootInfo {
             None => log::info!("framebuffer: none"),
         }
 
-        match RSDP.response() {
-            Some(rsdp) => log::info!("ACPI RSDP at {:p}", rsdp.address()),
+        match self.rsdp {
+            Some(rsdp) => log::info!("ACPI RSDP at physical {rsdp:#x}"),
             None => log::warn!("ACPI RSDP not found"),
         }
     }

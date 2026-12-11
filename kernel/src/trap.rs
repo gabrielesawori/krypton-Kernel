@@ -1,9 +1,9 @@
 //! Penanganan trap (exception dan interrupt) di sisi kernel.
 //!
 //! Kode masuk assembly dan penyimpanan register ada di crate `arch`. Modul
-//! ini memutuskan apa yang terjadi. Untuk sekarang breakpoint dicatat lalu
-//! dilanjutkan, dan semua trap lain dianggap bug kernel karena belum ada user
-//! mode maupun interrupt eksternal.
+//! ini memutuskan apa yang terjadi. Interrupt diteruskan ke [`crate::irq`].
+//! Breakpoint dicatat lalu dilanjutkan, dan exception lain dianggap bug kernel
+//! karena belum ada user mode.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -48,7 +48,7 @@ fn handle(frame: &mut TrapFrame) {
             panic!("unhandled exception: {frame}");
         }
         Some(_) => panic!("unhandled exception: {frame}"),
-        None => panic!("unexpected interrupt: {frame}"),
+        None => crate::irq::handle(frame.vector as u8),
     }
 }
 

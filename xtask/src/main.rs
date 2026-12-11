@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 const KERNEL_PACKAGE: &str = "krypton";
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 /// Crate yang dikompilasi untuk target bare-metal, jadi juga dicek clippy untuk target itu.
-const KERNEL_CRATES: &[&str] = &["krypton", "arch", "ktest", "mm"];
+const KERNEL_CRATES: &[&str] = &["krypton", "acpi", "arch", "ktest", "mm"];
 
 const LIMINE_VERSION: &str = "11.4.1";
 const LIMINE_REPO: &str = "https://github.com/Limine-Bootloader/Limine.git";

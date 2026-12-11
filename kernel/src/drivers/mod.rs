@@ -3,4 +3,6 @@
 //! Driver akan dipindah ke crate sendiri di `crates/drivers/` begitu jumlahnya
 //! bertambah (lihat ROADMAP §5).
 
+pub mod hpet;
+pub mod pit;
 pub mod uart16550;

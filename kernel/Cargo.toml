@@ -18,6 +18,7 @@ bench = false
 ktest = ["arch/ktest"]
 
 [dependencies]
+acpi.workspace = true
 arch.workspace = true
 ktest.workspace = true
 mm.workspace = true
