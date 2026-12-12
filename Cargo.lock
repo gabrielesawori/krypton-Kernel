@@ -34,6 +34,14 @@ name = "console"
 version = "0.2.0"
 
 [[package]]
+name = "cpio"
+version = "0.2.0"
+
+[[package]]
+name = "elf"
+version = "0.2.0"
+
+[[package]]
 name = "generator"
 version = "0.8.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -60,6 +68,8 @@ dependencies = [
  "acpi",
  "arch",
  "console",
+ "cpio",
+ "elf",
  "kasync",
  "ktest",
  "log",
@@ -355,3 +365,6 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.2.0"
+dependencies = [
+ "cpio",
+]

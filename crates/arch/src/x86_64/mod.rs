@@ -11,6 +11,8 @@ pub mod pic;
 pub mod port;
 pub mod registers;
 pub mod trap;
+#[cfg(target_os = "none")]
+pub mod user;
 
 #[cfg(target_os = "none")]
 mod entry;
@@ -40,7 +42,8 @@ pub fn stack_guard_pages() -> [(&'static str, mm::VirtAddr); 3] {
     gdt::BSP_TABLES.guard_pages()
 }
 
-/// Menyiapkan bootstrap processor: GDT, TSS, dan IDT.
+/// Menyiapkan bootstrap processor: GDT, TSS, IDT, data per CPU, dan MSR
+/// untuk user mode (`syscall`, SSE, SMEP/SMAP).
 ///
 /// Setelah ini exception ditangani oleh handler kernel. Interrupt eksternal
 /// masih mati.
@@ -56,5 +59,6 @@ pub unsafe fn init_bsp() {
         gdt::BSP_TABLES.load();
         idt::init();
         idt::load();
+        user::init_cpu(&user::BSP_LOCAL, gdt::BSP_TABLES.tss_ptr());
     }
 }

@@ -8,7 +8,7 @@ mod limine;
 use self::limine::{
     BaseRevision, BootloaderInfoRequest, BootloaderInfoResponse, ExecutableAddressRequest,
     FirmwareType, FirmwareTypeRequest, FramebufferRequest, HhdmRequest, MemmapRequest,
-    MemmapResponse, MpRequest, RequestsEndMarker, RequestsStartMarker, RsdpRequest,
+    MemmapResponse, ModuleRequest, MpRequest, RequestsEndMarker, RequestsStartMarker, RsdpRequest,
 };
 pub use self::limine::{ExecutableAddressResponse, MemmapEntry, MemoryKind};
 use ::mm::PhysAddr;
@@ -59,6 +59,13 @@ static RSDP: RsdpRequest = RsdpRequest::new_request();
 static EXECUTABLE_ADDRESS: ExecutableAddressRequest = ExecutableAddressRequest::new_request();
 
 #[used]
+#[unsafe(link_section = ".limine_requests")]
+static MODULES: ModuleRequest = ModuleRequest::new_request();
+
+/// Nama file initramfs di antara modul Limine (lihat `kernel/limine.conf`).
+const INITRAMFS_NAME: &str = "initramfs.cpio";
+
+#[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
 
@@ -73,6 +80,8 @@ pub struct BootInfo {
     pub rsdp: Option<PhysAddr>,
     /// Framebuffer pertama, jika ada layar.
     pub framebuffer: Option<FramebufferInfo>,
+    /// Arsip initramfs (cpio newc) yang dimuat bootloader.
+    pub initramfs: Option<&'static [u8]>,
 }
 
 /// Framebuffer linear dari bootloader.
@@ -139,6 +148,12 @@ impl BootInfo {
                 .expect("no executable address response"),
             rsdp,
             framebuffer,
+            initramfs: MODULES.response().and_then(|r| {
+                r.modules()
+                    .iter()
+                    .find(|m| m.path().ends_with(INITRAMFS_NAME))
+                    .map(|m| m.bytes())
+            }),
         }
     }
 
@@ -194,6 +209,11 @@ impl BootInfo {
         match self.rsdp {
             Some(rsdp) => log::info!("ACPI RSDP at physical {rsdp:#x}"),
             None => log::warn!("ACPI RSDP not found"),
+        }
+
+        match self.initramfs {
+            Some(archive) => log::info!("initramfs: {}", Bytes(archive.len() as u64)),
+            None => log::warn!("no initramfs module; user programs cannot start"),
         }
     }
 

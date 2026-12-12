@@ -232,7 +232,7 @@ impl CpuTables {
             *slot = stack.top().as_u64();
         }
         // SAFETY: dijamin oleh pemanggil: belum ada yang memakai tabel ini.
-        // RSP0 baru diisi saat user mode ada (v0.3).
+        // RSP0 diisi `enter_user` setiap kali CPU masuk user mode.
         unsafe { (*self.tss.get()).interrupt_stacks = ist };
 
         // SAFETY: sama seperti di atas.
@@ -241,6 +241,12 @@ impl CpuTables {
         // SAFETY: GDT dan TSS ada di dalam `self`, yang `'static`, dan
         // pemanggil menjamin hanya CPU ini yang memuatnya.
         unsafe { gdt.load() };
+    }
+
+    /// TSS milik tabel ini; RSP0-nya diisi setiap kali masuk user mode.
+    #[cfg(target_os = "none")]
+    pub(crate) fn tss_ptr(&self) -> *mut Tss {
+        self.tss.get()
     }
 
     /// Guard page di bawah setiap stack IST, beserta nama stack-nya.

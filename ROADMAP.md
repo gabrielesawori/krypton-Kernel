@@ -261,6 +261,22 @@ dicatat sebagai baseline.
 
 ### v0.3: User mode dan proses
 
+**Progres:** fondasi user mode sudah jalan
+([`docs/design/user-mode.md`](docs/design/user-mode.md)):
+- entry `syscall`/`sysret` dengan fallback `iretq`, data per CPU lewat GS,
+  dan state SSE per thread;
+- `UserContext::enter_user()`, sehingga thread user menjadi task kasync;
+- address space per proses yang berbagi separuh atas dengan kernel, dengan
+  `copy_from_user`/`copy_to_user` lewat page table proses;
+- SMEP dan SMAP aktif;
+- parser ELF64 dan cpio newc yang diuji di host, dan initramfs dari modul
+  Limine;
+- syscall `write`, `getpid`, `sched_yield`, `exit`, dan `exit_group`.
+
+Program yang fault dibunuh tanpa menjatuhkan kernel, dan program yang
+berputar tanpa henti di-preempt oleh timer. Berikutnya: auxv, `brk`, `mmap`,
+`arch_prctl`, dan syscall lain untuk musl hello world.
+
 **Cakupan:** entry `syscall`/`sysret` (dengan fallback ke `iretq` untuk RIP
 non-kanonik); `UserContext::enter_user()`; address space per proses; ELF loader
 statis beserta auxv (`AT_PHDR`, `AT_ENTRY`, `AT_RANDOM`, dan lainnya);

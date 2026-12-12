@@ -14,8 +14,10 @@ sebuah *future*.
 > dikalibrasi terhadap HPET, dan menampilkan log di layar lewat konsol
 > framebuffer. Sejak v0.2, pekerjaan kernel berjalan sebagai task async di
 > executor `kasync` (lihat [model async](docs/design/async-model.md)), dan
-> CPU tidur dengan `hlt` saat tidak ada yang siap. Rencana lengkap menuju
-> v1.0 ada di [ROADMAP.md](ROADMAP.md).
+> CPU tidur dengan `hlt` saat tidak ada yang siap. Menuju v0.3, kernel sudah
+> menjalankan program pertama di user mode dari initramfs (lihat
+> [user mode](docs/design/user-mode.md)). Rencana lengkap menuju v1.0 ada di
+> [ROADMAP.md](ROADMAP.md).
 
 ## Kebutuhan
 
@@ -56,11 +58,13 @@ Jalankan `cargo xtask help` untuk semua opsi.
 |---|---|
 | `kernel/` | Crate biner kernel: entry point, info boot, logger, driver awal |
 | `crates/acpi/` | Parser tabel ACPI (RSDP, XSDT, MADT, HPET); diuji di host |
+| `crates/elf/`, `crates/cpio/` | Parser ELF64 dan arsip cpio newc (initramfs); diuji di host |
 | `crates/arch/` | Lapisan abstraksi hardware; satu-satunya tempat kode khusus arsitektur |
 | `crates/mm/` | Tipe alamat, buddy frame allocator, heap slab, dan stack dengan guard page; diuji di host |
 | `crates/console/` | Konsol teks di atas framebuffer, dengan font Spleen 8x16; diuji di host |
 | `crates/kasync/` | Runtime async kernel: task, executor, timer wheel, `sleep`/`timeout`, primitif sync (`Mutex`, `RwLock`, `Semaphore`, channel, ...), task dump; diuji di host dan dengan loom |
 | `crates/ktest/` | Registri tes in-kernel (makro `ktest!`) |
+| `userland/` | Program user (ring 3) yang dimasukkan ke initramfs; workspace terpisah |
 | `xtask/` | Alat build: kernel, image ISO, QEMU, tes |
 | `ROADMAP.md` | Visi, desain async, dan milestone menuju v1.0 |
 

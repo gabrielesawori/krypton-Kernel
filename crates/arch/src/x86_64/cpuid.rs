@@ -3,6 +3,7 @@
 use core::arch::x86_64::__cpuid;
 
 const LEAF_FEATURES: u32 = 0x1;
+const LEAF_EXTENDED_FEATURES: u32 = 0x7;
 const LEAF_TSC: u32 = 0x15;
 const LEAF_EXTENDED_MAX: u32 = 0x8000_0000;
 const LEAF_POWER: u32 = 0x8000_0007;
@@ -11,6 +12,8 @@ const FEATURES_EDX_PAT: u32 = 1 << 16;
 const FEATURES_ECX_X2APIC: u32 = 1 << 21;
 const FEATURES_ECX_TSC_DEADLINE: u32 = 1 << 24;
 const POWER_EDX_INVARIANT_TSC: u32 = 1 << 8;
+const EXTENDED_EBX_SMEP: u32 = 1 << 7;
+const EXTENDED_EBX_SMAP: u32 = 1 << 20;
 
 fn max_leaf() -> u32 {
     __cpuid(0).eax
@@ -52,4 +55,23 @@ pub fn tsc_frequency_hz() -> Option<u64> {
         return None;
     }
     Some(u64::from(crystal_hz) * u64::from(numerator) / u64::from(denominator))
+}
+
+fn extended_features_ebx() -> u32 {
+    if max_leaf() < LEAF_EXTENDED_FEATURES {
+        return 0;
+    }
+    core::arch::x86_64::__cpuid_count(LEAF_EXTENDED_FEATURES, 0).ebx
+}
+
+/// Supervisor Mode Execution Prevention: kernel tidak bisa menjalankan kode
+/// di halaman user.
+pub fn has_smep() -> bool {
+    extended_features_ebx() & EXTENDED_EBX_SMEP != 0
+}
+
+/// Supervisor Mode Access Prevention: kernel tidak bisa mengakses halaman
+/// user tanpa izin eksplisit.
+pub fn has_smap() -> bool {
+    extended_features_ebx() & EXTENDED_EBX_SMAP != 0
 }

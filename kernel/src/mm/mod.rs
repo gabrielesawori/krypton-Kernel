@@ -14,7 +14,7 @@
 pub mod frame;
 pub mod heap;
 pub mod mmio;
-mod paging;
+pub(crate) mod paging;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 

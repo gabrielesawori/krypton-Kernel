@@ -14,6 +14,9 @@ use core::fmt;
 use mm::{PAGE_SIZE, PageFlags, PhysAddr, VirtAddr};
 
 const ENTRY_COUNT: usize = 512;
+/// Indeks PML4 separuh bawah (user) dan separuh atas (kernel).
+const USER_HALF: core::ops::Range<usize> = 0..256;
+const KERNEL_HALF: core::ops::Range<usize> = 256..512;
 
 /// Satu entri page table.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -177,6 +180,15 @@ pub enum UnmapError {
     NotMapped,
     /// Alamat berada di tengah halaman besar. Memecah halaman besar belum didukung.
     InsideHugePage,
+}
+
+/// Apa yang dilepas [`Mapper::clear_user_half`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freed {
+    /// Frame halaman yang dipetakan.
+    Page(PageSize),
+    /// Frame page table yang kini kosong.
+    Table,
 }
 
 /// Hasil penerjemahan alamat virtual.
@@ -363,11 +375,93 @@ impl<M: PhysMemory> Mapper<M> {
     /// Pointer ke entri untuk `virt` di `table` (tabel level `level`).
     fn entry(&self, table: PhysAddr, level: usize, virt: VirtAddr) -> *mut PageTableEntry {
         let index = (virt.as_u64() >> (12 + 9 * (level - 1))) as usize % ENTRY_COUNT;
+        self.slot(table, index)
+    }
+
+    /// Pointer ke entri ke-`index` di `table`.
+    fn slot(&self, table: PhysAddr, index: usize) -> *mut PageTableEntry {
+        assert!(index < ENTRY_COUNT);
         // `addr_of_mut!` tidak membuat referensi, jadi tidak ada aliasing
         // `&mut` yang tumpang tindih walaupun dua entri tabel sama diakses.
         let table = self.memory.table_ptr(table);
         // SAFETY: `index` < 512, jadi pointer tetap di dalam tabel.
         unsafe { (&raw mut (*table).0).cast::<PageTableEntry>().add(index) }
+    }
+
+    /// Memastikan setiap entri PML4 separuh atas (kernel) menunjuk tabel.
+    /// Address space proses menyalin entri-entri ini, jadi pemetaan kernel
+    /// yang dibuat kemudian otomatis terlihat di semua proses. Mengembalikan
+    /// jumlah tabel yang dialokasikan.
+    pub fn preallocate_kernel_half(&mut self) -> Result<usize, MapError> {
+        let mut allocated = 0;
+        for index in KERNEL_HALF {
+            let slot = self.slot(self.root, index);
+            // SAFETY: entri di PML4 yang valid, dengan akses eksklusif.
+            if unsafe { slot.read() }.is_present() {
+                continue;
+            }
+            let table = self.memory.alloc_table().ok_or(MapError::OutOfMemory)?;
+            let bits = PageTableEntry::PRESENT | PageTableEntry::WRITABLE;
+            // SAFETY: sama seperti di atas.
+            unsafe { slot.write(PageTableEntry::new(table, bits)) };
+            allocated += 1;
+        }
+        Ok(allocated)
+    }
+
+    /// Menyalin entri PML4 separuh atas dari hierarki `source`, sehingga
+    /// hierarki ini berbagi semua tabel kernel dengannya.
+    pub fn share_kernel_half(&mut self, source: PhysAddr) {
+        for index in KERNEL_HALF {
+            // SAFETY: kedua PML4 valid; entri dibaca dari `source` dan ditulis
+            // ke PML4 milik mapper ini.
+            unsafe {
+                let entry = self.slot(source, index).read();
+                self.slot(self.root, index).write(entry);
+            }
+        }
+    }
+
+    /// Membongkar semua pemetaan di separuh bawah (user). `free` dipanggil
+    /// untuk setiap halaman yang dipetakan dan setiap page table yang kini
+    /// kosong (setelah isinya). Tabel separuh atas tidak disentuh.
+    ///
+    /// Hierarki ini tidak boleh sedang aktif di CPU mana pun, karena TLB-nya
+    /// tidak dibersihkan.
+    pub fn clear_user_half(&mut self, mut free: impl FnMut(PhysAddr, Freed)) {
+        for index in USER_HALF {
+            let slot = self.slot(self.root, index);
+            // SAFETY: entri di PML4 yang valid, dengan akses eksklusif.
+            let entry = unsafe { slot.read() };
+            if entry.is_present() {
+                self.clear_table(entry.address(), 3, &mut free);
+                free(entry.address(), Freed::Table);
+                // SAFETY: sama seperti di atas.
+                unsafe { slot.write(PageTableEntry(0)) };
+            }
+        }
+    }
+
+    fn clear_table(
+        &mut self,
+        table: PhysAddr,
+        level: usize,
+        free: &mut impl FnMut(PhysAddr, Freed),
+    ) {
+        for index in 0..ENTRY_COUNT {
+            // SAFETY: `table` adalah tabel valid di hierarki ini.
+            let entry = unsafe { self.slot(table, index).read() };
+            if !entry.is_present() {
+                continue;
+            }
+            if level == 1 || entry.is_huge() {
+                let size = PageSize::at_level(level);
+                free(leaf_address(entry, size), Freed::Page(size));
+            } else {
+                self.clear_table(entry.address(), level - 1, free);
+                free(entry.address(), Freed::Table);
+            }
+        }
     }
 
     fn leaf_bits(&self, flags: PageFlags, size: PageSize) -> u64 {
@@ -875,6 +969,67 @@ mod tests {
         );
         assert!(wc.flags().contains(PageFlags::WRITE_COMBINING));
         assert!(!wc.flags().contains(PageFlags::UNCACHED));
+    }
+
+    #[test]
+    fn user_half_is_cleared_and_kernel_half_shared() {
+        let mut m = mapper();
+        let user = [0x40_0000u64, 0x40_1000, 0x7fff_ffff_e000];
+        for &addr in &user {
+            m.map(
+                VirtAddr::new(addr),
+                PhysAddr::new(addr & 0xff_f000),
+                PageSize::Size4K,
+                PageFlags::USER,
+            )
+            .unwrap();
+        }
+        let kernel = VirtAddr::new(0xffff_8000_0020_0000);
+        m.map(
+            kernel,
+            PhysAddr::new(0x20_0000),
+            PageSize::Size2M,
+            PageFlags::WRITE,
+        )
+        .unwrap();
+        assert_eq!(
+            m.preallocate_kernel_half().unwrap(),
+            255,
+            "one slot was already used"
+        );
+        assert_eq!(m.preallocate_kernel_half().unwrap(), 0);
+
+        // Hierarki baru yang berbagi separuh atas melihat pemetaan kernel,
+        // tetapi tidak melihat pemetaan user.
+        let old_root = m.root;
+        let new_root = m.memory.alloc_table().unwrap();
+        m.root = new_root;
+        m.share_kernel_half(old_root);
+        assert!(m.translate(kernel).is_some());
+        assert_eq!(m.translate(VirtAddr::new(0x40_0000)), None);
+        m.root = old_root;
+
+        let mut pages = Vec::new();
+        let mut tables = 0;
+        m.clear_user_half(|phys, freed| match freed {
+            Freed::Page(size) => pages.push((phys.as_u64(), size)),
+            Freed::Table => tables += 1,
+        });
+        pages.sort_unstable();
+        assert_eq!(
+            pages,
+            [
+                (0x40_0000, PageSize::Size4K),
+                (0x40_1000, PageSize::Size4K),
+                (0xff_e000, PageSize::Size4K)
+            ]
+        );
+        // Dua rantai PDPT/PD/PT terpisah: 0x40_0000 dan 0x7fff_ffff_e000.
+        assert_eq!(tables, 6);
+        for &addr in &user {
+            assert_eq!(m.translate(VirtAddr::new(addr)), None);
+        }
+        assert!(m.translate(kernel).is_some(), "kernel half untouched");
     }
 
     #[test]

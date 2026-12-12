@@ -1,0 +1,24 @@
+# Program user untuk Krypton. Workspace terpisah dari kernel: dibangun untuk
+# ring 3 (code model `small`), bukan untuk kernel.
+[workspace]
+resolver = "3"
+members = ["testprogs"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.98"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"

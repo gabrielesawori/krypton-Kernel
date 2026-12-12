@@ -1,0 +1,8 @@
+# Digabung dengan `.cargo/config.toml` di root repo (yang menambahkan
+# `relocation-model=static`). Program user dimuat di alamat rendah, jadi
+# memakai code model `small`, bukan `kernel`.
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = ["-C", "code-model=small"]

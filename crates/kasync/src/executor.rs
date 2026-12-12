@@ -227,6 +227,14 @@ impl Executor {
     ///
     /// Panic jika dipanggil dari dalam task (executor tidak bisa bersarang).
     pub fn run_until_idle(&self) -> usize {
+        self.run_until(|| false)
+    }
+
+    /// Seperti [`run_until_idle`](Self::run_until_idle), tetapi juga berhenti
+    /// begitu `done` bernilai `true`. Kondisi diperiksa setelah setiap
+    /// gelombang, jadi berguna saat ada task yang selalu siap (misalnya thread
+    /// user yang terus berputar dan mengalah di setiap detak timer).
+    pub fn run_until(&self, mut done: impl FnMut() -> bool) -> usize {
         assert!(
             !self.running.swap(true, Ordering::Acquire),
             "executor re-entered (block_on inside a task?)"
@@ -251,6 +259,9 @@ impl Executor {
                 let task = local.pop_front().expect("wave counted");
                 self.run_task(task, local);
                 polls += 1;
+            }
+            if done() {
+                break;
             }
         }
         self.running.store(false, Ordering::Release);

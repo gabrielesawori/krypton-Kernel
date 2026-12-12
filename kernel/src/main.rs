@@ -14,6 +14,7 @@ mod logger;
 mod mm;
 mod panic;
 mod platform;
+mod process;
 mod sync;
 mod tasks;
 mod time;
@@ -26,6 +27,11 @@ mod ktest_runner;
 mod qemu;
 
 use ::mm::GuardedStack;
+
+/// Program user pertama yang dijalankan setelah boot. Akan menjadi `/init`
+/// dari initramfs begitu ada shell (v0.3).
+#[cfg(not(feature = "ktest"))]
+const INIT: &str = "/bin/hello";
 
 /// Ukuran stack kernel bootstrap processor.
 const BOOT_STACK_SIZE: usize = 256 * 1024;
@@ -71,6 +77,14 @@ extern "C" fn kernel_main() -> ! {
         }
     }
 
+    process::init(boot_info.initramfs);
+    let (smep, smap) = arch::x86_64::user::protections();
+    log::info!(
+        "CPU: SMEP {}, SMAP {}",
+        if smep { "on" } else { "off" },
+        if smap { "on" } else { "off" }
+    );
+
     let platform = platform::init(&boot_info);
     irq::init(platform.madt.as_ref());
     time::init(platform.hpet.as_ref());
@@ -83,7 +97,15 @@ extern "C" fn kernel_main() -> ! {
     #[cfg(not(feature = "ktest"))]
     {
         tasks::spawn(async {
-            log::info!("boot complete; executor running, no other tasks yet");
+            log::info!("boot complete; starting {INIT}");
+            match process::spawn(INIT) {
+                Ok(init) => {
+                    let pid = init.process.pid;
+                    let status = init.exit.await;
+                    log::info!("{INIT} (pid {pid}) {status}; nothing left to run");
+                }
+                Err(error) => log::error!("cannot start {INIT}: {error}"),
+            }
         });
         tasks::run()
     }

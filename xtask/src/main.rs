@@ -17,7 +17,18 @@ const KERNEL_PACKAGE: &str = "krypton";
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 /// Crate yang dikompilasi untuk target bare-metal, jadi juga dicek clippy untuk target itu.
 const KERNEL_CRATES: &[&str] = &[
-    "krypton", "acpi", "arch", "console", "kasync", "ktest", "mm",
+    "krypton", "acpi", "arch", "console", "cpio", "elf", "kasync", "ktest", "mm",
+];
+
+/// Program user di `userland/` yang dimasukkan ke `/bin` di initramfs.
+const USER_PROGRAMS: &[&str] = &[
+    "hello",
+    "syscalls",
+    "fpu",
+    "segfault",
+    "kernel_read",
+    "privileged",
+    "spin",
 ];
 
 const LIMINE_VERSION: &str = "11.4.1";
@@ -241,8 +252,44 @@ fn build_kernel(paths: &Paths, opts: &Options, ktest: bool) -> Result<PathBuf> {
 }
 
 /// Membangun image ISO hibrida yang bisa di-boot lewat BIOS maupun UEFI.
+/// Perintah `cargo` yang dijalankan di workspace `userland/`. Direktori
+/// kerjanya penting: `userland/.cargo/config.toml` memilih target dan code
+/// model untuk program user.
+fn userland_cargo(paths: &Paths, subcommand: &str) -> Command {
+    let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.arg(subcommand).current_dir(paths.root.join("userland"));
+    cmd
+}
+
+/// Membangun program user lalu mengemasnya menjadi initramfs (cpio newc).
+fn build_initramfs(paths: &Paths) -> Result<PathBuf> {
+    let mut build = userland_cargo(paths, "build");
+    build.arg("--release");
+    exec(&mut build)?;
+
+    let binaries = paths
+        .root
+        .join("userland")
+        .join("target")
+        .join(KERNEL_TARGET)
+        .join("release");
+    let mut archive = cpio::Builder::new();
+    archive.add_dir("bin");
+    for program in USER_PROGRAMS {
+        let path = binaries.join(program);
+        let data = fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        archive.add_file(&format!("bin/{program}"), 0o755, &data);
+    }
+    let initramfs = paths.build.join("initramfs.cpio");
+    create_dir_all(&paths.build)?;
+    fs::write(&initramfs, archive.finish())
+        .map_err(|e| format!("writing {}: {e}", initramfs.display()))?;
+    Ok(initramfs)
+}
+
 fn build_image(paths: &Paths, opts: &Options, ktest: bool) -> Result<PathBuf> {
     let kernel = build_kernel(paths, opts, ktest)?;
+    let initramfs = build_initramfs(paths)?;
     let limine = ensure_limine(paths)?;
 
     let name = if ktest { "krypton-ktest" } else { "krypton" };
@@ -257,6 +304,7 @@ fn build_image(paths: &Paths, opts: &Options, ktest: bool) -> Result<PathBuf> {
     create_dir_all(&efi_dir)?;
 
     copy(&kernel, &boot_dir.join("krypton"))?;
+    copy(&initramfs, &boot_dir.join("initramfs.cpio"))?;
     copy(
         &paths.root.join("kernel").join("limine.conf"),
         &limine_dir.join("limine.conf"),
@@ -369,6 +417,13 @@ fn check(paths: &Paths) -> Result {
         "warnings",
     ]);
     exec(&mut host)?;
+
+    let mut user_fmt = userland_cargo(paths, "fmt");
+    user_fmt.arg("--check");
+    exec(&mut user_fmt)?;
+    let mut user_clippy = userland_cargo(paths, "clippy");
+    user_clippy.args(["--release", "--", "-D", "warnings"]);
+    exec(&mut user_clippy)?;
 
     for features in [None, Some("krypton/ktest")] {
         let mut kernel = cargo(paths, "clippy");

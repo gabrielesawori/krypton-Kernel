@@ -66,7 +66,9 @@ where
 
     let handle = spawn(future);
     loop {
-        EXECUTOR.run_until_idle();
+        // Bukan `run_until_idle`: task lain (misalnya thread user yang terus
+        // berputar) bisa membuat executor tidak pernah diam.
+        EXECUTOR.run_until(|| handle.is_finished());
         if handle.is_finished() {
             break;
         }

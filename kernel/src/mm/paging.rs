@@ -22,7 +22,7 @@ use crate::units::Bytes;
 
 /// Akses memori fisik untuk [`Mapper`]: lewat direct map, dengan frame dari
 /// allocator global.
-struct KernelMemory;
+pub(crate) struct KernelMemory;
 
 impl PhysMemory for KernelMemory {
     fn table_ptr(&self, addr: PhysAddr) -> *mut PageTable {
@@ -36,6 +36,8 @@ impl PhysMemory for KernelMemory {
 
 /// Page table kernel yang sedang aktif.
 static KERNEL_PAGE_TABLE: SpinLock<Option<Mapper<KernelMemory>>> = SpinLock::new(None);
+/// Kemampuan paging CPU, untuk page table proses.
+static FEATURES: crate::sync::Once<PagingFeatures> = crate::sync::Once::new();
 
 // Batas section image kernel, didefinisikan di `kernel/linker-x86_64.ld`.
 unsafe extern "C" {
@@ -64,6 +66,13 @@ pub(super) fn init(boot_info: &BootInfo) {
         boot_info.hhdm_offset,
     );
     map_kernel_image(&mut mapper, boot_info.executable);
+    // Setiap address space proses menyalin entri PML4 separuh atas. Dengan
+    // semua entri sudah menunjuk tabel, pemetaan kernel yang dibuat kemudian
+    // (MMIO, misalnya) otomatis terlihat di semua proses.
+    let preallocated = mapper
+        .preallocate_kernel_half()
+        .expect("out of memory for kernel page tables");
+    log::debug!("paging: {preallocated} kernel PML4 entries preallocated");
 
     // SAFETY: hierarki baru memetakan semua yang dipakai setelah ini: kode
     // dan data kernel (termasuk GDT, IDT, dan stack boot) di alamat yang sama
@@ -85,6 +94,28 @@ pub(super) fn init(boot_info: &BootInfo) {
         Bytes(tables * PAGE_SIZE),
     );
     *KERNEL_PAGE_TABLE.lock() = Some(mapper);
+    FEATURES.set(features);
+}
+
+/// Page table baru untuk sebuah proses: separuh bawah kosong, separuh atas
+/// berbagi tabel dengan page table kernel. `None` jika memori habis.
+pub(crate) fn new_user_mapper() -> Option<Mapper<KernelMemory>> {
+    let root = frame::alloc_zeroed(0)?;
+    let features = *FEATURES.get().expect("paging not initialized");
+    // SAFETY: `root` baru dialokasikan, berisi nol, dan hanya dipakai mapper
+    // ini.
+    let mut mapper = unsafe { Mapper::new(root, KernelMemory, features) };
+    mapper.share_kernel_half(kernel_root());
+    Some(mapper)
+}
+
+/// PML4 page table kernel.
+pub(crate) fn kernel_root() -> PhysAddr {
+    KERNEL_PAGE_TABLE
+        .lock()
+        .as_ref()
+        .expect("paging not initialized")
+        .root()
 }
 
 /// Memetakan region baru di page table kernel.

@@ -422,6 +422,59 @@ impl RsdpResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Module: file yang dimuat bootloader bersama kernel (misalnya initramfs)
+
+pub type ModuleRequest = Request<ModuleResponse>;
+
+impl ModuleRequest {
+    pub const fn new_request() -> Self {
+        Self::new([0x3e7e279702be32af, 0xca1c4f3bd1280cee])
+    }
+}
+
+#[repr(C)]
+pub struct ModuleResponse {
+    revision: u64,
+    module_count: u64,
+    modules: *const *const File,
+}
+
+impl ModuleResponse {
+    pub fn modules(&self) -> &'static [&'static File] {
+        // SAFETY: spesifikasi menjamin `modules` menunjuk ke `module_count`
+        // pointer yang valid.
+        unsafe { ptr_array(self.modules, self.module_count) }
+    }
+}
+
+/// File yang dimuat bootloader. Hanya field awal yang dideklarasikan; kernel
+/// tidak pernah membaca melewati field ini.
+#[repr(C)]
+pub struct File {
+    revision: u64,
+    address: *const u8,
+    size: u64,
+    path: *const c_char,
+    string: *const c_char,
+}
+
+impl File {
+    pub fn path(&self) -> &'static str {
+        // SAFETY: spesifikasi menjamin `path` string berakhiran nol yang valid.
+        unsafe { c_str(self.path) }
+    }
+
+    /// Isi file. Alamatnya di direct map (HHDM), yang juga dipetakan page
+    /// table kernel, dan memorinya (`ExecutableAndModules`) tidak pernah
+    /// dipakai ulang.
+    pub fn bytes(&self) -> &'static [u8] {
+        // SAFETY: bootloader menjamin `address` menunjuk `size` byte isi file
+        // yang hidup selama kernel berjalan.
+        unsafe { core::slice::from_raw_parts(self.address, self.size as usize) }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Executable address
 
 pub type ExecutableAddressRequest = Request<ExecutableAddressResponse>;

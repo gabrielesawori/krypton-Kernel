@@ -128,6 +128,31 @@ fn woken_tasks_are_not_starved_by_yielding_tasks() {
 }
 
 #[test]
+fn run_until_stops_even_when_tasks_are_always_ready() {
+    let ex = executor();
+    // Task yang selalu siap: `run_until_idle` tidak akan pernah kembali.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spinner = {
+        let stop = stop.clone();
+        ex.spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                yield_now().await;
+            }
+        })
+    };
+    let target = ex.spawn(async {
+        for _ in 0..3 {
+            yield_now().await;
+        }
+    });
+    ex.run_until(|| target.is_finished());
+    assert!(target.is_finished());
+    assert!(!spinner.is_finished());
+    stop.store(true, Ordering::SeqCst);
+    finish(ex, spinner);
+}
+
+#[test]
 fn budget_forces_long_loops_to_yield() {
     let ex = executor();
     let log = Arc::new(Mutex::new(Vec::new()));

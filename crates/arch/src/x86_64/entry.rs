@@ -13,7 +13,10 @@
 //! Stack sudah rata 16 byte saat `call`: CPU meratakan RSP sebelum mendorong
 //! frame, dan frame berukuran 22 x 8 = 176 byte (kelipatan 16).
 //!
-//! TODO(v0.3): `swapgs` saat trap datang dari user mode.
+//! Trap dari user mode (ring 3) diawali `swapgs` supaya GS menunjuk data per
+//! CPU milik kernel. Trap seperti itu tidak kembali lewat `iretq` di sini:
+//! register user disalin ke `UserContext`, lalu kernel melanjutkan
+//! `enter_user` yang sedang menunggu (lihat [`super::user`]).
 
 use core::arch::global_asm;
 
@@ -36,7 +39,24 @@ pub(crate) fn stub_address(vector: u8) -> u64 {
     unsafe { arch_trap_stub_table[usize::from(vector)] }
 }
 
+/// Vektor pertama yang berupa interrupt, bukan exception.
+const FIRST_INTERRUPT: u64 = 32;
+
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
+    if frame.from_user() {
+        // SAFETY: trap dari ring 3 hanya terjadi selama `enter_user`.
+        unsafe { super::user::save_trap(frame) };
+        // Interrupt tetap dilayani kernel (EOI, handler perangkat).
+        // Exception milik program user diputuskan oleh pemanggil
+        // `enter_user`, bukan oleh handler trap kernel.
+        if frame.vector >= FIRST_INTERRUPT {
+            // SAFETY: lihat di bawah.
+            unsafe { krypton_trap_handler(frame) };
+        }
+        // SAFETY: `enter_user` sedang menunggu di CPU ini, dan frame trap di
+        // stack tidak dibutuhkan lagi.
+        unsafe { super::user::arch_return_to_kernel() };
+    }
     // SAFETY: `trap_handler!` mendefinisikan simbol ini dengan signature yang
     // sama persis. `frame` menunjuk ke frame valid di stack yang hanya dipakai
     // oleh trap ini.
@@ -112,6 +132,12 @@ global_asm!(
     .p2align 4
     arch_trap_common:
         cld
+        // CS yang didorong CPU ada di [rsp + 24] (setelah vektor, kode error,
+        // dan RIP). RPL 3 berarti trap datang dari user mode.
+        test qword ptr [rsp + 24], 3
+        jz 1f
+        swapgs
+    1:
         push rax
         push rbx
         push rcx
@@ -147,6 +173,8 @@ global_asm!(
         pop rbx
         pop rax
         add rsp, 16
+        // Hanya trap dari kernel yang sampai di sini, jadi tidak perlu
+        // `swapgs` sebelum kembali.
         iretq
 
     .popsection
