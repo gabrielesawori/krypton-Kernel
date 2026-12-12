@@ -204,6 +204,83 @@ mod tests {
             );
         }
 
+        fn sync_primitives_coordinate_kernel_tasks() {
+            use alloc::sync::Arc;
+
+            use kasync::sync::{Event, Mutex, mpsc};
+
+            const WORKERS: u64 = 16;
+            let (total, mut reports) = block_on(async {
+                let counter = Arc::new(Mutex::new(0u64));
+                let start = Arc::new(Event::new());
+                let (tx, mut rx) = mpsc::channel(4);
+                let workers: Vec<_> = (0..WORKERS)
+                    .map(|id| {
+                        let (counter, start, tx) = (counter.clone(), start.clone(), tx.clone());
+                        spawn(async move {
+                            start.wait().await;
+                            let mut guard = counter.lock().await;
+                            let value = *guard;
+                            // Guard dipegang melewati `.await`: task lain
+                            // menunggu di antrean mutex, bukan berputar.
+                            sleep(Duration::from_millis(1)).await;
+                            *guard = value + 1;
+                            drop(guard);
+                            tx.send(id).await.expect("receiver alive");
+                        })
+                    })
+                    .collect();
+                drop(tx);
+                start.set();
+                let mut reports = Vec::new();
+                while let Some(id) = rx.recv().await {
+                    reports.push(id);
+                }
+                for worker in workers {
+                    worker.await;
+                }
+                let total = *counter.lock().await;
+                (total, reports)
+            });
+            reports.sort_unstable();
+            assert_eq!(total, WORKERS);
+            assert_eq!(reports, (0..WORKERS).collect::<Vec<_>>());
+        }
+
+        fn rwlock_and_semaphore_work_in_the_kernel() {
+            use alloc::sync::Arc;
+
+            use kasync::sync::{RwLock, Semaphore};
+
+            let (sum, peak) = block_on(async {
+                let table = Arc::new(RwLock::new([0u32; 8]));
+                let limit = Arc::new(Semaphore::new(3));
+                let active = Arc::new(AtomicUsize::new(0));
+                let peak = Arc::new(AtomicUsize::new(0));
+                let writers: Vec<_> = (0..8)
+                    .map(|slot| {
+                        let (table, limit, active, peak) =
+                            (table.clone(), limit.clone(), active.clone(), peak.clone());
+                        spawn(async move {
+                            let _permit = limit.acquire().await.expect("semaphore open");
+                            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(now, Ordering::SeqCst);
+                            sleep(Duration::from_millis(2)).await;
+                            table.write().await[slot] = slot as u32 + 1;
+                            active.fetch_sub(1, Ordering::SeqCst);
+                        })
+                    })
+                    .collect();
+                for writer in writers {
+                    writer.await;
+                }
+                let sum: u32 = table.read().await.iter().sum();
+                (sum, peak.load(Ordering::SeqCst))
+            });
+            assert_eq!(sum, (1..=8).sum());
+            assert!(peak <= 3, "semaphore let {peak} tasks in at once");
+        }
+
         fn irq_to_task_wake_latency_is_measured() {
             const SAMPLES: usize = 64;
             static IRQ_TSC: AtomicU64 = AtomicU64::new(0);

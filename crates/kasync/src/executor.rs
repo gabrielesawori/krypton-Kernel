@@ -17,8 +17,8 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::inbox::Inbox;
+use crate::shim::spin::SpinMutex;
 use crate::state::{NOTIFIED, RUNNING, SCHEDULED};
-use crate::sync::spin::SpinMutex;
 use crate::task::{self, Header, JoinHandle};
 use crate::wheel::TimerWheel;
 

@@ -7,8 +7,8 @@
 
 use core::task::Waker;
 
-use crate::sync::Ordering::{AcqRel, Acquire, Release};
-use crate::sync::{AtomicUsize, UnsafeCell};
+use crate::shim::Ordering::{AcqRel, Acquire, Release};
+use crate::shim::{AtomicUsize, UnsafeCell};
 
 const WAITING: usize = 0;
 const REGISTERING: usize = 0b01;

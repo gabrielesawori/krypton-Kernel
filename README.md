@@ -5,7 +5,7 @@ kompatibilitas dengan ABI syscall Linux, dan semua jalur yang menunggu di dalam
 kernel ditulis dengan `async`/`await`: setiap thread pengguna dijalankan sebagai
 sebuah *future*.
 
-> **Status: v0.1 selesai (CPU dan memori).** Kernel boot di QEMU lewat
+> **Status: v0.2 selesai (inti async).** Kernel boot di QEMU lewat
 > Limine (BIOS dan UEFI), memuat GDT, TSS, dan IDT sendiri, menangani
 > exception dengan dump register, mengelola memori fisik dengan buddy
 > allocator, memakai page table sendiri (direct map, izin per section, guard
@@ -59,7 +59,7 @@ Jalankan `cargo xtask help` untuk semua opsi.
 | `crates/arch/` | Lapisan abstraksi hardware; satu-satunya tempat kode khusus arsitektur |
 | `crates/mm/` | Tipe alamat, buddy frame allocator, heap slab, dan stack dengan guard page; diuji di host |
 | `crates/console/` | Konsol teks di atas framebuffer, dengan font Spleen 8x16; diuji di host |
-| `crates/kasync/` | Runtime async kernel: task, executor, timer wheel, `sleep`/`timeout`, task dump; diuji di host dan dengan loom |
+| `crates/kasync/` | Runtime async kernel: task, executor, timer wheel, `sleep`/`timeout`, primitif sync (`Mutex`, `RwLock`, `Semaphore`, channel, ...), task dump; diuji di host dan dengan loom |
 | `crates/ktest/` | Registri tes in-kernel (makro `ktest!`) |
 | `xtask/` | Alat build: kernel, image ISO, QEMU, tes |
 | `ROADMAP.md` | Visi, desain async, dan milestone menuju v1.0 |

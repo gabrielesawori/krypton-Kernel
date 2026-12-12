@@ -10,7 +10,9 @@
 //! - [`JoinHandle`]: menunggu hasil task;
 //! - waktu: [`sleep`], [`sleep_until`], [`timeout`];
 //! - kombinator: [`join`], [`select`], [`yield_now`], [`budget`];
-//! - jalur dari interrupt: [`IrqSignal`] dan [`AtomicWaker`].
+//! - jalur dari interrupt: [`IrqSignal`] dan [`AtomicWaker`];
+//! - sinkronisasi: [`sync::Mutex`], [`sync::RwLock`], [`sync::Semaphore`],
+//!   [`sync::WaitQueue`], [`sync::Event`], dan channel [`sync::mpsc`].
 //!
 //! Aturan penting (ROADMAP §4.2):
 //! - `wake` aman dari handler interrupt: tanpa lock dan tanpa alokasi;
@@ -29,8 +31,8 @@ extern crate alloc;
 
 mod atomic_waker;
 mod inbox;
+mod shim;
 mod state;
-mod sync;
 
 #[cfg(not(loom))]
 mod executor;
@@ -38,6 +40,10 @@ mod executor;
 mod future;
 #[cfg(not(loom))]
 mod signal;
+#[cfg(not(loom))]
+mod slab;
+#[cfg(not(loom))]
+pub mod sync;
 #[cfg(not(loom))]
 mod task;
 #[cfg(all(test, not(loom)))]

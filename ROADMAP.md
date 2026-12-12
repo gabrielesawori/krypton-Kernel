@@ -245,8 +245,10 @@ dengan `hlt` saat tidak ada yang siap. Ketiga kriteria selesai sudah
 terpenuhi: 100.000 task berjalan bersamaan, tes loom untuk state task, run
 queue, dan `AtomicWaker` lulus di host (loom sempat menemukan bug wake yang
 hilang), dan latensi wake dari IRQ tercatat sebagai baseline di
-[`docs/design/async-model.md`](docs/design/async-model.md). Berikutnya:
-primitif sync async.
+[`docs/design/async-model.md`](docs/design/async-model.md). Primitif sync
+async (`Mutex`, `RwLock`, `Semaphore`, `WaitQueue`, `Event`, channel MPSC)
+sudah ada: FIFO, aman dibatalkan, dan tanpa alokasi per penantian. **Semua
+cakupan dan kriteria v0.2 sudah terpenuhi.** Berikutnya: v0.3.
 
 **Cakupan:** `kasync` (task, waker, executor single-core, timer wheel, `sleep`,
 `yield_now`, `select`/`join`, budget kooperatif); primitif sync async; jalur

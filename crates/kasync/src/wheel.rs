@@ -12,14 +12,12 @@
 //! lebih halus. Bitmap slot terisi per level membuat slot kosong dilewati
 //! tanpa diperiksa satu per satu.
 //!
-//! Entri disimpan di slab dengan daftar kosong, jadi menyisipkan dan
-//! membatalkan timer O(1) dan tidak pernah mengalokasi kecuali slab harus
-//! tumbuh. Slab terdiri dari potongan [`CHUNK`] entri: ratusan ribu timer
-//! tidak butuh satu alokasi raksasa (heap kernel paling banyak memberi 4 MiB
-//! bersebelahan), dan entri tidak pernah disalin saat slab tumbuh.
+//! Entri disimpan di [`Slab`], jadi menyisipkan dan membatalkan timer O(1),
+//! dan ratusan ribu timer tidak butuh satu alokasi besar.
 
-use alloc::vec::Vec;
 use core::task::Waker;
+
+use crate::slab::Slab;
 
 pub(crate) const LEVELS: usize = 6;
 const SLOT_BITS: u32 = 6;
@@ -27,8 +25,6 @@ const SLOTS: usize = 1 << SLOT_BITS;
 /// Jarak tenggat terjauh yang bisa disimpan.
 pub(crate) const MAX_DELAY: u64 = (1 << (SLOT_BITS * LEVELS as u32)) - 1;
 const NIL: usize = usize::MAX;
-/// Jumlah entri per potongan slab.
-const CHUNK: usize = 1024;
 
 /// Pengenal timer. `generation` mencegah kunci lama (dari timer yang sudah
 /// dibangunkan) mengenai entri baru di indeks yang sama.
@@ -41,65 +37,21 @@ pub(crate) struct TimerKey {
 struct Entry {
     /// Tenggat yang disimpan, sudah dipotong ke [`MAX_DELAY`].
     deadline: u64,
-    waker: Option<Waker>,
+    waker: Waker,
     generation: u64,
+    /// Tetangga di slot.
     prev: usize,
-    /// Tetangga di slot, atau entri kosong berikutnya jika tidak dipakai.
     next: usize,
     level: u8,
     slot: u8,
 }
 
-/// Slab entri dalam potongan berukuran tetap.
-struct Entries {
-    chunks: Vec<Vec<Entry>>,
-    len: usize,
-}
-
-impl Entries {
-    const fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, entry: Entry) -> usize {
-        if self.len.is_multiple_of(CHUNK) {
-            self.chunks.push(Vec::with_capacity(CHUNK));
-        }
-        self.chunks.last_mut().expect("chunk").push(entry);
-        self.len += 1;
-        self.len - 1
-    }
-
-    fn get(&self, index: usize) -> Option<&Entry> {
-        self.chunks.get(index / CHUNK)?.get(index % CHUNK)
-    }
-}
-
-impl core::ops::Index<usize> for Entries {
-    type Output = Entry;
-
-    fn index(&self, index: usize) -> &Entry {
-        &self.chunks[index / CHUNK][index % CHUNK]
-    }
-}
-
-impl core::ops::IndexMut<usize> for Entries {
-    fn index_mut(&mut self, index: usize) -> &mut Entry {
-        &mut self.chunks[index / CHUNK][index % CHUNK]
-    }
-}
-
 pub(crate) struct TimerWheel {
     /// Waktu yang sudah diproses.
     elapsed: u64,
-    entries: Entries,
-    free: usize,
+    entries: Slab<Entry>,
     heads: [[usize; SLOTS]; LEVELS],
     occupied: [u64; LEVELS],
-    len: usize,
     next_generation: u64,
 }
 
@@ -128,17 +80,15 @@ impl TimerWheel {
     pub(crate) const fn new() -> Self {
         Self {
             elapsed: 0,
-            entries: Entries::new(),
-            free: NIL,
+            entries: Slab::new(),
             heads: [[NIL; SLOTS]; LEVELS],
             occupied: [0; LEVELS],
-            len: 0,
             next_generation: 0,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.len
+        self.entries.len()
     }
 
     /// Menyimpan timer yang membangunkan `waker` pada `deadline`. Jika
@@ -151,32 +101,23 @@ impl TimerWheel {
         let deadline = deadline.min(self.elapsed + MAX_DELAY);
         let generation = self.next_generation;
         self.next_generation += 1;
-        let entry = Entry {
+        let index = self.entries.insert(Entry {
             deadline,
-            waker: Some(waker),
+            waker,
             generation,
             prev: NIL,
             next: NIL,
             level: 0,
             slot: 0,
-        };
-        let index = if self.free == NIL {
-            self.entries.push(entry)
-        } else {
-            let index = self.free;
-            self.free = self.entries[index].next;
-            self.entries[index] = entry;
-            index
-        };
+        });
         self.link(index);
-        self.len += 1;
         Ok(TimerKey { index, generation })
     }
 
     fn is_live(&self, key: TimerKey) -> bool {
         self.entries
             .get(key.index)
-            .is_some_and(|e| e.generation == key.generation && e.waker.is_some())
+            .is_some_and(|e| e.generation == key.generation)
     }
 
     /// Mengganti waker timer. `false` jika timer sudah dibangunkan atau
@@ -186,8 +127,8 @@ impl TimerWheel {
             return false;
         }
         let slot = &mut self.entries[key.index].waker;
-        if !slot.as_ref().is_some_and(|w| w.will_wake(waker)) {
-            *slot = Some(waker.clone());
+        if !slot.will_wake(waker) {
+            slot.clone_from(waker);
         }
         true
     }
@@ -198,7 +139,7 @@ impl TimerWheel {
             return false;
         }
         self.unlink(key.index);
-        drop(self.release(key.index));
+        self.entries.remove(key.index);
         true
     }
 
@@ -216,9 +157,8 @@ impl TimerWheel {
             while index != NIL {
                 let next = self.entries[index].next;
                 if self.entries[index].deadline <= self.elapsed {
-                    if let Some(waker) = self.release(index) {
-                        fire(waker);
-                    }
+                    let entry = self.entries.remove(index).expect("linked entry is live");
+                    fire(entry.waker);
                 } else {
                     // Turun ke level yang lebih halus, relatif ke waktu baru.
                     self.link(index);
@@ -300,16 +240,6 @@ impl TimerWheel {
         if next != NIL {
             self.entries[next].prev = prev;
         }
-    }
-
-    /// Mengembalikan entri ke daftar kosong dan menyerahkan waker-nya.
-    fn release(&mut self, index: usize) -> Option<Waker> {
-        let entry = &mut self.entries[index];
-        let waker = entry.waker.take();
-        entry.next = self.free;
-        self.free = index;
-        self.len -= 1;
-        waker
     }
 }
 
@@ -433,10 +363,10 @@ mod tests {
     #[test]
     fn many_timers_span_several_slab_chunks() {
         let mut h = Harness::new();
-        let ids: Vec<u64> = (0..3 * CHUNK as u64)
+        let ids: Vec<u64> = (0..3 * crate::slab::CHUNK as u64)
             .map(|i| h.insert(1 + i % 10).0)
             .collect();
-        assert_eq!(h.wheel.len(), 3 * CHUNK);
+        assert_eq!(h.wheel.len(), 3 * crate::slab::CHUNK);
         let mut fired = Vec::new();
         for now in 1..=10 {
             fired.extend(h.advance(now));
@@ -444,10 +374,10 @@ mod tests {
         fired.sort_unstable();
         assert_eq!(fired, ids);
         // Entri kosong dipakai ulang; slab tidak tumbuh lagi.
-        for _ in 0..3 * CHUNK {
+        for _ in 0..3 * crate::slab::CHUNK {
             h.insert(20).1.expect("future deadline");
         }
-        assert_eq!(h.wheel.entries.chunks.len(), 3);
+        assert_eq!(h.wheel.entries.chunk_count(), 3);
     }
 
     /// Operasi acak dibandingkan dengan model sederhana (`BTreeMap`).

@@ -12,8 +12,8 @@
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 
-use crate::sync::AtomicPtr;
-use crate::sync::Ordering::{Acquire, Relaxed, Release};
+use crate::shim::AtomicPtr;
+use crate::shim::Ordering::{Acquire, Relaxed, Release};
 
 /// Node yang bisa masuk [`Inbox`]: punya satu pointer `next` atomik.
 pub(crate) trait Linked: Sized {

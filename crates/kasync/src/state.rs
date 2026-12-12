@@ -16,8 +16,8 @@
 //! sehingga `end_poll` menjadwalkan ulang), atau sesudah `end_poll` (task
 //! dijadwalkan lagi). Invariant ini diperiksa dengan loom.
 
-use crate::sync::AtomicUsize;
-use crate::sync::Ordering::{AcqRel, Acquire};
+use crate::shim::AtomicUsize;
+use crate::shim::Ordering::{AcqRel, Acquire};
 
 pub(crate) const SCHEDULED: usize = 1 << 0;
 pub(crate) const RUNNING: usize = 1 << 1;

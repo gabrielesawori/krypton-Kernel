@@ -362,3 +362,338 @@ fn a_hundred_thousand_tasks_sleep_concurrently() {
     assert_eq!(ex.task_count(), 0);
     assert!(handles.iter().all(JoinHandle::is_finished));
 }
+
+// --- Primitif sinkronisasi ----------------------------------------------------
+
+mod sync_primitives {
+    use std::pin::pin;
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::sync::mpsc::{self, TryRecvError, TrySendError};
+    use crate::sync::{Event, Mutex, RwLock, Semaphore, TryAcquireError, WaitQueue};
+
+    /// Mem-poll `future` sekali dengan waker kosong.
+    fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        std::pin::Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[test]
+    fn mutex_guards_survive_awaits_without_lost_updates() {
+        let ex = executor();
+        let counter = Arc::new(Mutex::new(0));
+        let handles: Vec<_> = (0..50)
+            .map(|_| {
+                let counter = counter.clone();
+                ex.spawn(async move {
+                    let mut guard = counter.lock().await;
+                    let value = *guard;
+                    // Task lain berjalan selama kita menunggu di sini, tetapi
+                    // tidak bisa masuk ke bagian kritis.
+                    yield_now().await;
+                    *guard = value + 1;
+                })
+            })
+            .collect();
+        ex.run_until_idle();
+        assert!(handles.iter().all(JoinHandle::is_finished));
+        assert_eq!(*counter.try_lock().unwrap(), 50);
+    }
+
+    #[test]
+    fn mutex_waiters_are_served_in_fifo_order() {
+        static RELEASE: IrqSignal = IrqSignal::new();
+        let ex = executor();
+        let mutex = Arc::new(Mutex::new(Vec::new()));
+        let holder = {
+            let mutex = mutex.clone();
+            ex.spawn(async move {
+                let _guard = mutex.lock().await;
+                RELEASE.wait().await;
+            })
+        };
+        ex.run_until_idle();
+        for name in ["first", "second", "third"] {
+            let mutex = mutex.clone();
+            ex.spawn(async move { mutex.lock().await.push(name) });
+            ex.run_until_idle();
+        }
+        assert!(mutex.try_lock().is_none(), "queued waiters block try_lock");
+        RELEASE.raise();
+        finish(ex, holder);
+        assert_eq!(*mutex.try_lock().unwrap(), ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn cancelled_waiters_pass_their_turn_on() {
+        let semaphore = Semaphore::new(1);
+        let held = semaphore.try_acquire().unwrap();
+        let mut a = semaphore.acquire();
+        let mut b = semaphore.acquire();
+        assert!(poll_once(&mut a).is_pending());
+        assert!(poll_once(&mut b).is_pending());
+
+        // Izin diberikan kepada `a`, tetapi `a` dibatalkan sebelum sempat
+        // mengambilnya: izin harus pindah ke `b`.
+        drop(held);
+        drop(a);
+        let permit = match poll_once(&mut b) {
+            Poll::Ready(Ok(permit)) => permit,
+            _ => panic!("b did not get the permit"),
+        };
+        assert_eq!(semaphore.available_permits(), 0);
+        drop(permit);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn timed_out_lock_waiter_leaves_the_queue() {
+        static RELEASE: IrqSignal = IrqSignal::new();
+        let ex = executor();
+        set_now(0);
+        let mutex = Arc::new(Mutex::new(()));
+        let holder = {
+            let mutex = mutex.clone();
+            ex.spawn(async move {
+                let _guard = mutex.lock().await;
+                RELEASE.wait().await;
+            })
+        };
+        ex.run_until_idle();
+        let impatient = {
+            let mutex = mutex.clone();
+            ex.spawn(async move {
+                timeout(Duration::from_millis(5), mutex.lock())
+                    .await
+                    .is_ok()
+            })
+        };
+        let patient = {
+            let mutex = mutex.clone();
+            ex.spawn(async move { drop(mutex.lock().await) })
+        };
+        ex.run_until_idle();
+        set_now(10);
+        assert!(!finish(ex, impatient), "impatient waiter timed out");
+        RELEASE.raise();
+        finish(ex, holder);
+        finish(ex, patient);
+    }
+
+    #[test]
+    fn large_requests_are_not_starved_by_small_ones() {
+        let semaphore = Semaphore::new(3);
+        let held = semaphore.try_acquire_many(3).unwrap();
+        let mut big = semaphore.acquire_many(3);
+        let mut small = semaphore.acquire();
+        assert!(poll_once(&mut big).is_pending());
+        assert!(poll_once(&mut small).is_pending());
+        assert_eq!(
+            semaphore.try_acquire().err(),
+            Some(TryAcquireError::NoPermits),
+            "newcomers cannot overtake the queue"
+        );
+        drop(held);
+        let Poll::Ready(Ok(big_permit)) = poll_once(&mut big) else {
+            panic!("big request not served first");
+        };
+        assert!(poll_once(&mut small).is_pending());
+        drop(big_permit);
+        assert!(matches!(poll_once(&mut small), Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn closing_a_semaphore_fails_all_waiters() {
+        let semaphore = Semaphore::new(0);
+        let mut waiter = semaphore.acquire();
+        assert!(poll_once(&mut waiter).is_pending());
+        semaphore.close();
+        assert!(matches!(poll_once(&mut waiter), Poll::Ready(Err(_))));
+        assert!(matches!(
+            poll_once(&mut semaphore.acquire()),
+            Poll::Ready(Err(_))
+        ));
+        assert_eq!(semaphore.try_acquire().err(), Some(TryAcquireError::Closed));
+    }
+
+    #[test]
+    fn rwlock_shares_reads_and_queued_writers_block_new_readers() {
+        let lock = RwLock::new(1);
+        let r1 = lock.try_read().unwrap();
+        let r2 = lock.try_read().unwrap();
+        assert_eq!(*r1 + *r2, 2);
+        let mut writer = pin!(lock.write());
+        assert!(poll_once(&mut writer).is_pending());
+        assert!(lock.try_read().is_none(), "reader would starve the writer");
+        drop((r1, r2));
+        let Poll::Ready(mut guard) = poll_once(&mut writer) else {
+            panic!("writer not served");
+        };
+        *guard = 5;
+        drop(guard);
+        assert_eq!(*lock.try_read().unwrap(), 5);
+    }
+
+    #[test]
+    fn wait_queue_wakes_tasks_when_the_condition_holds() {
+        let ex = executor();
+        let queue = Arc::new(WaitQueue::new());
+        let level = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (1..=3)
+            .map(|needed| {
+                let (queue, level) = (queue.clone(), level.clone());
+                ex.spawn(async move {
+                    queue
+                        .wait_until(|| level.load(Ordering::SeqCst) >= needed)
+                        .await;
+                    needed
+                })
+            })
+            .collect();
+        ex.run_until_idle();
+        level.store(2, Ordering::SeqCst);
+        assert_eq!(queue.notify_all(), 3);
+        ex.run_until_idle();
+        let finished: Vec<_> = handles.iter().map(JoinHandle::is_finished).collect();
+        assert_eq!(finished, [true, true, false], "third waiter re-queued");
+        level.store(3, Ordering::SeqCst);
+        assert!(queue.notify_one());
+        ex.run_until_idle();
+        assert!(handles.iter().all(JoinHandle::is_finished));
+        assert!(!queue.notify_one(), "queue is empty again");
+    }
+
+    #[test]
+    fn event_releases_every_waiter_until_reset() {
+        let ex = executor();
+        let event = Arc::new(Event::new());
+        let handles: Vec<_> = (0..10)
+            .map(|_| {
+                let event = event.clone();
+                ex.spawn(async move { event.wait().await })
+            })
+            .collect();
+        ex.run_until_idle();
+        assert!(handles.iter().all(|h| !h.is_finished()));
+        event.set();
+        ex.run_until_idle();
+        assert!(handles.iter().all(JoinHandle::is_finished));
+
+        let late = {
+            let event = event.clone();
+            ex.spawn(async move { event.wait().await })
+        };
+        finish(ex, late);
+        event.reset();
+        assert!(!event.is_set());
+    }
+
+    #[test]
+    fn channels_deliver_in_order_with_backpressure() {
+        let ex = executor();
+        let (tx, mut rx) = mpsc::channel(2);
+        tx.try_send(0).unwrap();
+        tx.try_send(1).unwrap();
+        assert!(matches!(tx.try_send(2), Err(TrySendError::Full(2))));
+
+        let producer = ex.spawn(async move {
+            for value in 2..100 {
+                tx.send(value).await.unwrap();
+            }
+        });
+        let consumer = ex.spawn(async move {
+            let mut received = Vec::new();
+            while let Some(value) = rx.recv().await {
+                received.push(value);
+            }
+            received
+        });
+        finish(ex, producer);
+        assert_eq!(finish(ex, consumer), (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn dropping_the_receiver_fails_blocked_senders() {
+        let ex = executor();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send("queued").unwrap();
+        let blocked = ex.spawn(async move { tx.send("blocked").await.map_err(|e| e.0) });
+        ex.run_until_idle();
+        assert!(!blocked.is_finished());
+        assert_eq!(rx.try_recv(), Ok("queued"));
+        drop(rx);
+        // Penerima sempat mengosongkan satu slot (izinnya sudah diberikan
+        // kepada pengirim) sebelum pergi; pesan tetap dikembalikan.
+        assert_eq!(finish(ex, blocked), Err("blocked"));
+
+        let (tx, rx) = mpsc::channel::<u8>(1);
+        drop(rx);
+        assert!(tx.is_closed());
+        assert!(matches!(tx.try_send(1), Err(TrySendError::Closed(1))));
+    }
+
+    #[test]
+    fn receivers_see_disconnection_after_draining() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let tx2 = tx.clone();
+        tx.try_send(1).unwrap();
+        drop(tx);
+        assert_eq!(rx.try_recv(), Ok(1));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty), "tx2 still alive");
+        tx2.try_send(2).unwrap();
+        drop(tx2);
+        assert_eq!(rx.try_recv(), Ok(2));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    /// Pengirim dan penerima di executor berbeda, di thread OS berbeda:
+    /// wake lintas thread dan backpressure diuji bersamaan.
+    #[test]
+    fn channel_works_across_executors_on_different_threads() {
+        const PRODUCERS: u64 = 4;
+        const MESSAGES: u64 = 5_000;
+        let (tx, mut rx) = mpsc::channel(8);
+        let done = Arc::new(AtomicBool::new(false));
+
+        let producer_thread = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let ex = executor();
+                let handles: Vec<_> = (0..PRODUCERS)
+                    .map(|p| {
+                        let tx = tx.clone();
+                        ex.spawn(async move {
+                            for i in 0..MESSAGES {
+                                tx.send(p * MESSAGES + i).await.unwrap();
+                            }
+                        })
+                    })
+                    .collect();
+                drop(tx);
+                while !handles.iter().all(JoinHandle::is_finished) {
+                    ex.run_until_idle();
+                    std::thread::yield_now();
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+
+        let ex = executor();
+        let consumer = ex.spawn(async move {
+            let (mut count, mut sum) = (0u64, 0u64);
+            while let Some(value) = rx.recv().await {
+                count += 1;
+                sum += value;
+            }
+            (count, sum)
+        });
+        while !consumer.is_finished() {
+            ex.run_until_idle();
+            std::thread::yield_now();
+        }
+        producer_thread.join().unwrap();
+        assert!(done.load(Ordering::SeqCst));
+        let total = PRODUCERS * MESSAGES;
+        assert_eq!(finish(ex, consumer), (total, total * (total - 1) / 2));
+    }
+}

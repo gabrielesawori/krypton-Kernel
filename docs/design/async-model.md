@@ -128,6 +128,39 @@ async fn rx_task() {         // bottom-half
 `IrqSignal` menggabungkan beberapa `raise` sebelum task sempat berjalan,
 seperti interrupt yang tertunda, dan hanya boleh ditunggu satu task.
 
+## Primitif sinkronisasi
+
+`kasync::sync` berisi primitif untuk koordinasi antar task. Semuanya
+menunggu dengan `.await`, bukan dengan berputar:
+
+| Primitif | Kegunaan |
+|---|---|
+| `Mutex<T>` | akses eksklusif; guard boleh dipegang melewati `.await` |
+| `RwLock<T>` | banyak pembaca atau satu penulis |
+| `Semaphore` | membatasi jumlah pemegang; bisa ditutup |
+| `WaitQueue` | menunggu kondisi (`wait_until`), seperti `wait_queue_head_t` di Linux |
+| `Event` | sinyal manual-reset untuk banyak penunggu |
+| `mpsc::channel` | antrean pesan berkapasitas, dengan backpressure |
+
+Prinsip yang sama berlaku untuk semuanya:
+
+- **FIFO dan adil.** `Mutex` dan `RwLock` dibangun di atas `Semaphore` yang
+  melayani permintaan sesuai urutan datang. Permintaan baru tidak boleh
+  menyalip antrean, jadi penulis `RwLock` yang sedang antre menahan pembaca
+  sesudahnya dan tidak bisa kelaparan.
+- **Aman dibatalkan.** Future yang di-drop (misalnya oleh `timeout` atau
+  `select`) keluar dari antrean. Jika ia sudah diberi giliran tetapi belum
+  sempat memakainya, giliran itu diteruskan ke penunggu berikutnya.
+- **Tanpa alokasi per penantian.** Penunggu disimpan di slab berpotongan
+  milik primitifnya; slab hanya mengalokasi saat tumbuh. Channel
+  mengalokasikan seluruh kapasitasnya saat dibuat.
+- **Hanya untuk kode task.** Lock internalnya tidak mematikan interrupt.
+  Handler interrupt memakai `IrqSignal`, lalu task meneruskan ke primitif
+  lain (misalnya channel).
+
+`Mutex` async lebih mahal daripada `SpinLock` kernel. Untuk bagian kritis
+pendek yang tidak pernah menunggu, `SpinLock` tetap pilihan yang tepat.
+
 ## Task dump
 
 `tasks::dump()` mencetak semua task yang belum selesai beserta lokasi spawn
@@ -138,9 +171,9 @@ tasks: 1 live, 1 timers
   task      3 waiting   polls      1  spawned at kernel/src/tasks.rs:153:26, last wait at kernel/src/tasks.rs:153:40
 ```
 
-Primitif kasync (`sleep`, `yield_now`, `budget`, `IrqSignal::wait`) memakai
-`#[track_caller]` dan mencatat lokasi pemanggilnya ke header task setiap kali
-mengembalikan `Pending`.
+Primitif kasync (`sleep`, `yield_now`, `budget`, `IrqSignal::wait`, dan
+semua primitif di `kasync::sync`) memakai `#[track_caller]` dan mencatat
+lokasi pemanggilnya ke header task setiap kali mengembalikan `Pending`.
 
 ## Aturan untuk kode kernel
 
@@ -158,7 +191,10 @@ mengembalikan `Pending`.
 ## Verifikasi
 
 - **Tes host** (`cargo test -p kasync`): runtime utuh dengan jam palsu,
-  termasuk 100.000 task, pembatalan, budget, dan task dump. Timer wheel diuji
+  termasuk 100.000 task, pembatalan, budget, dan task dump. Primitif
+  sinkronisasi diuji untuk mutual exclusion melewati `.await`, urutan FIFO,
+  penerusan giliran saat dibatalkan, penulis yang tidak kelaparan, dan
+  channel antar executor di thread OS berbeda. Timer wheel diuji
   dengan 20.000 operasi acak yang dibandingkan dengan model `BTreeMap`.
 - **Loom** (`cargo xtask test`, atau
   `LOOM_MAX_PREEMPTIONS=3 RUSTFLAGS="--cfg loom" cargo test -p kasync --release --lib`):
@@ -187,7 +223,5 @@ in-kernel mencetaknya ke log setiap kali dijalankan.
 
 ## Belum ada
 
-- Primitif sinkronisasi async (`Mutex`, `RwLock`, `Semaphore`, `WaitQueue`,
-  `Event`, channel): langkah berikutnya di v0.2.
 - Executor per CPU, work stealing, dan wake lintas CPU dengan IPI (v0.5).
 - Idle tanpa detak (tickless) dan `kvm-clock` sebagai sumber jam di VM.
