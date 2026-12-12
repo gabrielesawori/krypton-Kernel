@@ -338,6 +338,25 @@ impl<M: PhysMemory> Mapper<M> {
         })
     }
 
+    /// Mengganti izin halaman 4 KiB di `virt`, tanpa mengubah frame-nya.
+    /// TLB tidak dibersihkan; pemanggil yang melakukannya jika hierarki ini
+    /// sedang aktif.
+    pub fn update_flags(&mut self, virt: VirtAddr, flags: PageFlags) -> Result<(), UnmapError> {
+        if !is_canonical(virt) {
+            return Err(UnmapError::NonCanonical);
+        }
+        let (slot, level) = self.find_leaf(virt).ok_or(UnmapError::NotMapped)?;
+        if level != 1 {
+            return Err(UnmapError::InsideHugePage);
+        }
+        // SAFETY: `slot` adalah entri daun di tabel yang valid.
+        let entry = unsafe { slot.read() };
+        let bits = self.leaf_bits(flags, PageSize::Size4K);
+        // SAFETY: sama seperti di atas.
+        unsafe { slot.write(PageTableEntry::new(entry.address(), bits)) };
+        Ok(())
+    }
+
     /// Menerjemahkan alamat virtual ke alamat fisik.
     pub fn translate(&self, virt: VirtAddr) -> Option<Translation> {
         if !is_canonical(virt) {
@@ -1030,6 +1049,28 @@ mod tests {
             assert_eq!(m.translate(VirtAddr::new(addr)), None);
         }
         assert!(m.translate(kernel).is_some(), "kernel half untouched");
+    }
+
+    #[test]
+    fn flags_can_be_changed_in_place() {
+        let mut m = mapper();
+        let virt = VirtAddr::new(0x40_0000);
+        m.map(
+            virt,
+            PhysAddr::new(0x9000),
+            PageSize::Size4K,
+            PageFlags::USER | PageFlags::WRITE,
+        )
+        .unwrap();
+        m.update_flags(virt, PageFlags::USER | PageFlags::EXECUTE)
+            .unwrap();
+        let t = m.translate(virt).unwrap();
+        assert_eq!(t.phys, PhysAddr::new(0x9000), "frame unchanged");
+        assert!(t.flags.contains(PageFlags::EXECUTE) && !t.flags.contains(PageFlags::WRITE));
+        assert_eq!(
+            m.update_flags(VirtAddr::new(0x50_0000), PageFlags::USER),
+            Err(UnmapError::NotMapped)
+        );
     }
 
     #[test]

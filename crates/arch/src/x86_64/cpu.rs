@@ -119,3 +119,21 @@ pub unsafe fn run_on_stack(top: VirtAddr, entry: extern "C" fn() -> !) -> ! {
         )
     }
 }
+
+/// 64 bit acak dari generator hardware (`rdrand`), atau `None` jika
+/// generator sedang kehabisan entropi. Hanya boleh dipanggil jika CPU punya
+/// `rdrand` (lihat `cpuid::has_rdrand`).
+pub fn rdrand() -> Option<u64> {
+    for _ in 0..10 {
+        let value: u64;
+        let ok: u8;
+        // SAFETY: `rdrand` hanya menulis register tujuan dan flag carry.
+        unsafe {
+            asm!("rdrand {}", "setc {}", out(reg) value, out(reg_byte) ok, options(nomem, nostack))
+        };
+        if ok != 0 {
+            return Some(value);
+        }
+    }
+    None
+}

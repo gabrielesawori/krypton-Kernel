@@ -64,6 +64,46 @@ ktest::ktest! {
         assert_eq!(block_on(child.exit), ExitStatus::Killed(KillReason::Requested));
     }
 
+    fn memory_syscalls_follow_linux_semantics() {
+        let (status, output) = run("/bin/memory");
+        assert_eq!(status, ExitStatus::Exited(0), "check {status:?} failed");
+        assert_eq!(output, b"memory ok\n");
+    }
+
+    fn writing_a_read_only_mapping_is_killed() {
+        let (status, _) = run("/bin/readonly_write");
+        let ExitStatus::Killed(KillReason::Segfault { address, error }) = status else {
+            panic!("expected a segfault, got {status:?}");
+        };
+        assert_eq!(address % 4096, 8);
+        assert!(alloc::format!("{error}").contains("protection violation"), "{error}");
+    }
+
+    fn unmodified_musl_static_pie_runs() {
+        let frames_before = frame::stats().free_frames;
+        let child = spawn_with(
+            "/bin/musl-hello",
+            &["/bin/musl-hello", "first", "second"],
+            &["HOME=/home/krypton", "TERM=linux"],
+        )
+        .expect("spawn");
+        let status = block_on(child.exit);
+        let output = alloc::string::String::from_utf8(child.process.output()).expect("UTF-8");
+        assert_eq!(status, ExitStatus::Exited(7), "output:\n{output}");
+        assert_eq!(
+            output,
+            "Hello from musl and Rust std!\n\
+             args: [\"/bin/musl-hello\", \"first\", \"second\"]\n\
+             HOME=/home/krypton\n\
+             sum of squares: 332833500, big buffer: 8388608 bytes\n\
+             pi is about 3.1416\n\
+             thread-local counter: 3\n"
+        );
+        // Buffer 8 MiB (lewat `mmap`) dan seluruh address space kembali.
+        let leaked = frames_before.saturating_sub(frame::stats().free_frames);
+        assert!(leaked < 8, "{leaked} frames not returned after exit");
+    }
+
     fn missing_programs_are_reported() {
         assert!(matches!(spawn("/bin/does-not-exist"), Err(SpawnError::NotFound)));
     }

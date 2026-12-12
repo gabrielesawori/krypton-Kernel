@@ -29,7 +29,14 @@ const USER_PROGRAMS: &[&str] = &[
     "kernel_read",
     "privileged",
     "spin",
+    "memory",
+    "readonly_write",
 ];
+
+/// Program Linux biasa (Rust std + musl, static-pie) di `userland/musl/`,
+/// juga dimasukkan ke `/bin`.
+const MUSL_PROGRAMS: &[&str] = &["musl-hello"];
+const MUSL_TARGET: &str = "x86_64-unknown-linux-musl";
 
 const LIMINE_VERSION: &str = "11.4.1";
 const LIMINE_REPO: &str = "https://github.com/Limine-Bootloader/Limine.git";
@@ -40,6 +47,8 @@ const LIMINE_COMMIT: &str = "5be26a73d7b7b4d4477d18be94e1d16e615adf56";
 /// Status keluar QEMU saat kernel menulis 0x10 ke isa-debug-exit.
 const QEMU_EXIT_SUCCESS: i32 = (0x10 << 1) | 1;
 const TEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Emulasi TCG kira-kira sepuluh kali lebih lambat daripada KVM.
+const TEST_TIMEOUT_TCG: Duration = Duration::from_secs(400);
 
 const USAGE: &str = "\
 Usage: cargo xtask <command> [options]
@@ -252,33 +261,40 @@ fn build_kernel(paths: &Paths, opts: &Options, ktest: bool) -> Result<PathBuf> {
 }
 
 /// Membangun image ISO hibrida yang bisa di-boot lewat BIOS maupun UEFI.
-/// Perintah `cargo` yang dijalankan di workspace `userland/`. Direktori
-/// kerjanya penting: `userland/.cargo/config.toml` memilih target dan code
-/// model untuk program user.
-fn userland_cargo(paths: &Paths, subcommand: &str) -> Command {
+/// Perintah `cargo` yang dijalankan di workspace `dir` (relatif ke root).
+/// Direktori kerjanya penting: `.cargo/config.toml` di sana memilih target
+/// (dan code model) untuk program user.
+fn userland_cargo(paths: &Paths, dir: &str, subcommand: &str) -> Command {
     let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    cmd.arg(subcommand).current_dir(paths.root.join("userland"));
+    cmd.arg(subcommand).current_dir(paths.root.join(dir));
     cmd
 }
 
+/// Workspace program user: direktori, target, dan program yang dimasukkan.
+const USER_WORKSPACES: &[(&str, &str, &[&str])] = &[
+    ("userland", KERNEL_TARGET, USER_PROGRAMS),
+    ("userland/musl", MUSL_TARGET, MUSL_PROGRAMS),
+];
+
 /// Membangun program user lalu mengemasnya menjadi initramfs (cpio newc).
 fn build_initramfs(paths: &Paths) -> Result<PathBuf> {
-    let mut build = userland_cargo(paths, "build");
-    build.arg("--release");
-    exec(&mut build)?;
-
-    let binaries = paths
-        .root
-        .join("userland")
-        .join("target")
-        .join(KERNEL_TARGET)
-        .join("release");
     let mut archive = cpio::Builder::new();
     archive.add_dir("bin");
-    for program in USER_PROGRAMS {
-        let path = binaries.join(program);
-        let data = fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        archive.add_file(&format!("bin/{program}"), 0o755, &data);
+    for &(dir, target, programs) in USER_WORKSPACES {
+        let mut build = userland_cargo(paths, dir, "build");
+        build.arg("--release");
+        exec(&mut build)?;
+        let binaries = paths
+            .root
+            .join(dir)
+            .join("target")
+            .join(target)
+            .join("release");
+        for program in programs {
+            let path = binaries.join(program);
+            let data = fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+            archive.add_file(&format!("bin/{program}"), 0o755, &data);
+        }
     }
     let initramfs = paths.build.join("initramfs.cpio");
     create_dir_all(&paths.build)?;
@@ -387,7 +403,12 @@ fn test(paths: &Paths, opts: &Options) -> Result {
         let mut qemu = qemu_command(paths, opts, &iso, firmware, true)?;
         // Tanpa stdin, QEMU tidak mengubah mode terminal.
         qemu.stdin(Stdio::null());
-        let status = run_with_timeout(&mut qemu, TEST_TIMEOUT)?;
+        let timeout = if uses_kvm(opts) {
+            TEST_TIMEOUT
+        } else {
+            TEST_TIMEOUT_TCG
+        };
+        let status = run_with_timeout(&mut qemu, timeout)?;
         match status.code() {
             Some(QEMU_EXIT_SUCCESS) => eprintln!("==> in-kernel tests passed ({firmware})"),
             Some(code) => {
@@ -418,12 +439,14 @@ fn check(paths: &Paths) -> Result {
     ]);
     exec(&mut host)?;
 
-    let mut user_fmt = userland_cargo(paths, "fmt");
-    user_fmt.arg("--check");
-    exec(&mut user_fmt)?;
-    let mut user_clippy = userland_cargo(paths, "clippy");
-    user_clippy.args(["--release", "--", "-D", "warnings"]);
-    exec(&mut user_clippy)?;
+    for &(dir, _, _) in USER_WORKSPACES {
+        let mut user_fmt = userland_cargo(paths, dir, "fmt");
+        user_fmt.arg("--check");
+        exec(&mut user_fmt)?;
+        let mut user_clippy = userland_cargo(paths, dir, "clippy");
+        user_clippy.args(["--release", "--", "-D", "warnings"]);
+        exec(&mut user_clippy)?;
+    }
 
     for features in [None, Some("krypton/ktest")] {
         let mut kernel = cargo(paths, "clippy");
@@ -512,7 +535,7 @@ fn qemu_command(
         .arg(iso);
 
     // KVM jauh lebih cepat, tapi breakpoint GDB lebih andal di TCG.
-    if opts.kvm && !opts.gdb && kvm_available() {
+    if uses_kvm(opts) {
         qemu.args(["-accel", "kvm", "-cpu", "host"]);
     } else {
         qemu.args(["-accel", "tcg", "-cpu", "max"]);
@@ -550,6 +573,12 @@ fn qemu_command(
         qemu.args(["-s", "-S"]);
     }
     Ok(qemu)
+}
+
+/// QEMU memakai KVM: diminta, tidak sedang di-debug dengan GDB (breakpoint
+/// software lebih andal di TCG), dan `/dev/kvm` bisa dipakai.
+fn uses_kvm(opts: &Options) -> bool {
+    opts.kvm && !opts.gdb && kvm_available()
 }
 
 fn kvm_available() -> bool {

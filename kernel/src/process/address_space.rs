@@ -9,10 +9,15 @@
 //! - pointer yang tidak dipetakan menghasilkan [`Fault`], bukan page fault
 //!   di kernel (cikal bakal `NeedsFault` di ROADMAP §4.4);
 //! - SMAP bisa dinyalakan tanpa biaya.
+//!
+//! Wilayah memori yang dipakai proses dicatat sebagai VMA (image, stack,
+//! heap `brk`, dan `mmap` anonim). Untuk sekarang halaman diberi frame saat
+//! wilayahnya dibuat, kecuali halaman `PROT_NONE`. Pengisian saat page fault
+//! (demand paging) menyusul.
 
 use alloc::collections::BTreeMap;
 
-use ::mm::{PAGE_SIZE, PageFlags, PhysAddr, VirtAddr};
+use ::mm::{PAGE_SIZE, PageFlags, PhysAddr, VirtAddr, align_up};
 use arch::x86_64::paging::{self, Freed, MapError, Mapper, PageSize};
 use arch::x86_64::user::USER_END;
 
@@ -28,15 +33,280 @@ pub struct Fault {
 #[derive(Debug)]
 pub struct OutOfMemory;
 
+/// Izin wilayah memori dari sisi program (`PROT_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Protection {
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+}
+
+impl Protection {
+    pub const NONE: Self = Self {
+        read: false,
+        write: false,
+        execute: false,
+    };
+    pub const READ_WRITE: Self = Self {
+        read: true,
+        write: true,
+        execute: false,
+    };
+
+    const PROT_READ: u64 = 1;
+    const PROT_WRITE: u64 = 2;
+    const PROT_EXEC: u64 = 4;
+
+    /// Dari argumen `prot` syscall; `None` jika ada bit yang tidak dikenal.
+    pub fn from_prot(prot: u64) -> Option<Self> {
+        if prot & !(Self::PROT_READ | Self::PROT_WRITE | Self::PROT_EXEC) != 0 {
+            return None;
+        }
+        Some(Self {
+            read: prot & Self::PROT_READ != 0,
+            write: prot & Self::PROT_WRITE != 0,
+            execute: prot & Self::PROT_EXEC != 0,
+        })
+    }
+
+    fn is_none(self) -> bool {
+        self == Self::NONE
+    }
+
+    /// Flag halaman. Di x86 setiap halaman yang bisa diakses user juga bisa
+    /// dibaca. Halaman `PROT_NONE` yang sudah berisi tetap dipetakan, tetapi
+    /// tanpa bit USER, sehingga isinya terjaga dan tidak bisa disentuh user
+    /// maupun `copy_*_user`.
+    fn page_flags(self) -> PageFlags {
+        if self.is_none() {
+            return PageFlags::READ_ONLY;
+        }
+        let mut flags = PageFlags::USER;
+        if self.write {
+            flags = flags | PageFlags::WRITE;
+        }
+        if self.execute {
+            flags = flags | PageFlags::EXECUTE;
+        }
+        flags
+    }
+}
+
+/// Satu wilayah memori virtual: `[start, end)` dengan izin yang sama.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vma {
+    pub end: u64,
+    pub protection: Protection,
+}
+
 pub struct AddressSpace {
     mapper: Mapper<KernelMemory>,
+    /// Wilayah yang dipakai, dikunci dengan alamat awalnya. Tidak tumpang
+    /// tindih.
+    vmas: BTreeMap<u64, Vma>,
+    /// Awal dan ujung heap `brk`.
+    brk_start: u64,
+    brk: u64,
 }
 
 impl AddressSpace {
     pub fn new() -> Result<Self, OutOfMemory> {
         Ok(Self {
             mapper: new_user_mapper().ok_or(OutOfMemory)?,
+            vmas: BTreeMap::new(),
+            brk_start: 0,
+            brk: 0,
         })
+    }
+
+    fn is_active(&self) -> bool {
+        paging::active_root() == self.root()
+    }
+
+    fn flush(&self, page: u64) {
+        if self.is_active() {
+            paging::flush(VirtAddr::new(page));
+        }
+    }
+
+    /// Apakah `[start, end)` bebas dari wilayah yang sudah ada.
+    pub fn is_free(&self, start: u64, end: u64) -> bool {
+        // Wilayah terakhir yang mulai sebelum `end` tidak boleh melewati
+        // `start`.
+        self.vmas
+            .range(..end)
+            .next_back()
+            .is_none_or(|(_, vma)| vma.end <= start)
+    }
+
+    /// Membuat wilayah baru di `[start, end)` (rata halaman, harus bebas)
+    /// berisi nol.
+    pub fn map_region(
+        &mut self,
+        start: u64,
+        end: u64,
+        protection: Protection,
+    ) -> Result<(), MapError> {
+        debug_assert!(self.is_free(start, end));
+        self.vmas.insert(start, Vma { end, protection });
+        if protection.is_none() {
+            return Ok(());
+        }
+        for page in (start..end).step_by(PAGE_SIZE as usize) {
+            self.map_new_page(page, protection)?;
+        }
+        Ok(())
+    }
+
+    fn map_new_page(&mut self, page: u64, protection: Protection) -> Result<(), MapError> {
+        let frame = frame::alloc_zeroed(0).ok_or(MapError::OutOfMemory)?;
+        if let Err(error) = self.mapper.map(
+            VirtAddr::new(page),
+            frame,
+            PageSize::Size4K,
+            protection.page_flags(),
+        ) {
+            // SAFETY: frame baru, belum dipetakan di mana pun.
+            unsafe { frame::free(frame, 0) };
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Memotong wilayah supaya ada batas tepat di `at`.
+    fn split_at(&mut self, at: u64) {
+        let Some((&start, &vma)) = self.vmas.range(..at).next_back() else {
+            return;
+        };
+        if vma.end > at {
+            self.vmas.insert(start, Vma { end: at, ..vma });
+            self.vmas.insert(at, vma);
+        }
+    }
+
+    /// Menghapus semua pemetaan di `[start, end)` (rata halaman), seperti
+    /// `munmap`. Bagian yang memang kosong dilewati.
+    pub fn unmap_region(&mut self, start: u64, end: u64) {
+        self.split_at(start);
+        self.split_at(end);
+        let starts: alloc::vec::Vec<u64> = self.vmas.range(start..end).map(|(&s, _)| s).collect();
+        for vma_start in starts {
+            let vma = self.vmas.remove(&vma_start).expect("listed above");
+            for page in (vma_start..vma.end).step_by(PAGE_SIZE as usize) {
+                if let Ok(old) = self.mapper.unmap(VirtAddr::new(page)) {
+                    self.flush(page);
+                    // SAFETY: halaman user anonim hanya dimiliki address space
+                    // ini, dan pemetaannya baru saja dihapus.
+                    unsafe { frame::free(old.phys, 0) };
+                }
+            }
+        }
+    }
+
+    /// Mengganti izin `[start, end)` (rata halaman), seperti `mprotect`.
+    /// `false` jika ada bagian rentang yang tidak dipetakan.
+    pub fn protect_region(
+        &mut self,
+        start: u64,
+        end: u64,
+        protection: Protection,
+    ) -> Result<bool, MapError> {
+        let mut cursor = start;
+        for (&vma_start, vma) in self.vmas.range(..end) {
+            if vma.end <= cursor {
+                continue;
+            }
+            if vma_start > cursor {
+                return Ok(false);
+            }
+            cursor = vma.end;
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            return Ok(false);
+        }
+
+        self.split_at(start);
+        self.split_at(end);
+        for vma in self.vmas.range_mut(start..end).map(|(_, vma)| vma) {
+            vma.protection = protection;
+        }
+        for page in (start..end).step_by(PAGE_SIZE as usize) {
+            let virt = VirtAddr::new(page);
+            if self.mapper.translate(virt).is_some() {
+                self.mapper
+                    .update_flags(virt, protection.page_flags())
+                    .expect("user pages are 4 KiB");
+                self.flush(page);
+            } else if !protection.is_none() {
+                // Halaman `PROT_NONE` yang belum pernah diberi frame.
+                self.map_new_page(page, protection)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Mengisi nol semua halaman yang sudah diberi frame di `[start, end)`
+    /// (rata halaman), apa pun izinnya.
+    pub fn zero_mapped(&mut self, start: u64, end: u64) {
+        for page in (start..end).step_by(PAGE_SIZE as usize) {
+            if let Some(translation) = self.mapper.translate(VirtAddr::new(page)) {
+                let frame = phys_to_virt(translation.phys).as_mut_ptr::<u8>();
+                // SAFETY: frame halaman user ini hanya dimiliki address space
+                // ini, dan proses tidak sedang berjalan.
+                unsafe { frame.write_bytes(0, PAGE_SIZE as usize) };
+            }
+        }
+    }
+
+    /// Mencari rentang bebas sepanjang `len` di bawah `top`, dari atas ke
+    /// bawah (seperti `mmap` di Linux).
+    pub fn find_free(&self, len: u64, bottom: u64, top: u64) -> Option<u64> {
+        let mut ceiling = top;
+        for (&start, vma) in self.vmas.range(..top).rev() {
+            if vma.end < ceiling && ceiling - vma.end.max(bottom) >= len {
+                return Some(ceiling - len);
+            }
+            ceiling = ceiling.min(start);
+            if ceiling < bottom.saturating_add(len) {
+                return None;
+            }
+        }
+        (ceiling >= bottom.saturating_add(len)).then(|| ceiling - len)
+    }
+
+    /// Menetapkan awal heap `brk` (tepat setelah image program).
+    pub fn init_brk(&mut self, start: u64) {
+        self.brk_start = start;
+        self.brk = start;
+    }
+
+    /// `brk(addr)`: menggeser ujung heap ke `addr` dan mengembalikan ujung
+    /// yang berlaku. Permintaan yang tidak bisa dipenuhi mengembalikan ujung
+    /// lama, seperti Linux.
+    pub fn set_brk(&mut self, addr: u64) -> u64 {
+        if addr < self.brk_start || addr >= USER_END {
+            return self.brk;
+        }
+        let old_end = align_up(self.brk, PAGE_SIZE);
+        let new_end = align_up(addr, PAGE_SIZE);
+        if new_end > old_end {
+            if !self.is_free(old_end, new_end)
+                || self
+                    .map_region(old_end, new_end, Protection::READ_WRITE)
+                    .is_err()
+            {
+                // Halaman yang sempat dipetakan dilepas lagi.
+                self.unmap_region(old_end, new_end);
+                return self.brk;
+            }
+        } else if new_end < old_end {
+            self.unmap_region(new_end, old_end);
+        }
+        self.brk = addr;
+        self.brk
     }
 
     pub fn root(&self) -> PhysAddr {
@@ -50,25 +320,6 @@ impl AddressSpace {
             // data, dan stack kernel tetap terpetakan.
             unsafe { paging::activate(self.root()) };
         }
-    }
-
-    /// Memetakan halaman-halaman baru berisi nol. `pages` memetakan alamat
-    /// halaman ke izinnya; flag `USER` ditambahkan otomatis.
-    pub fn map_zeroed(&mut self, pages: &BTreeMap<u64, PageFlags>) -> Result<(), MapError> {
-        for (&page, &flags) in pages {
-            let frame = frame::alloc_zeroed(0).ok_or(MapError::OutOfMemory)?;
-            if let Err(error) = self.mapper.map(
-                VirtAddr::new(page),
-                frame,
-                PageSize::Size4K,
-                flags | PageFlags::USER,
-            ) {
-                // SAFETY: frame baru, belum dipetakan di mana pun.
-                unsafe { frame::free(frame, 0) };
-                return Err(error);
-            }
-        }
-        Ok(())
     }
 
     /// Memanggil `f` untuk setiap potongan `[addr, addr + len)` yang berada di

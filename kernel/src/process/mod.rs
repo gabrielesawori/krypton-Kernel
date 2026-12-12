@@ -107,10 +107,41 @@ impl fmt::Display for SpawnError {
     }
 }
 
+/// `struct k_sigaction` Linux x86_64: handler, flag, restorer, dan mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+/// `stack_t`: stack alternatif untuk handler sinyal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AltStack {
+    pub base: u64,
+    pub flags: u32,
+    pub size: u64,
+}
+
+/// `SS_DISABLE`: tidak ada stack alternatif.
+pub const SS_DISABLE: u32 = 2;
+
+/// Pengaturan sinyal proses. Pengiriman sinyal belum ada (v0.6), tetapi
+/// pengaturannya sudah disimpan supaya program yang memasang handler
+/// (misalnya std Rust) mendapat jawaban yang konsisten.
+pub struct SignalState {
+    /// Indeks 0 untuk sinyal 1.
+    pub actions: [SigAction; 64],
+    pub mask: u64,
+    pub alt_stack: AltStack,
+}
+
 pub struct Process {
     pub pid: u32,
     pub name: String,
     kill_requested: AtomicBool,
+    pub signals: SpinLock<SignalState>,
     /// Baris output yang belum lengkap, menunggu `\n`.
     line: SpinLock<Vec<u8>>,
     /// Awal output proses, untuk diperiksa tes.
@@ -118,6 +149,10 @@ pub struct Process {
 }
 
 impl Process {
+    fn is_killed(&self) -> bool {
+        self.kill_requested.load(Ordering::Relaxed)
+    }
+
     /// Meminta proses berhenti. Proses berhenti pada trap berikutnya, paling
     /// lambat pada detak timer berikutnya.
     #[cfg_attr(
@@ -177,8 +212,17 @@ pub struct Child {
     pub exit: JoinHandle<ExitStatus>,
 }
 
-/// Menjalankan program `path` dari initramfs sebagai proses baru.
+/// Lingkungan bawaan proses dari kernel.
+const DEFAULT_ENV: &[&str] = &["HOME=/", "PATH=/bin", "TERM=linux"];
+
+/// Menjalankan program `path` dari initramfs sebagai proses baru, dengan
+/// `argv = [path]` dan lingkungan bawaan.
 pub fn spawn(path: &str) -> Result<Child, SpawnError> {
+    spawn_with(path, &[path], DEFAULT_ENV)
+}
+
+/// Seperti [`spawn`], dengan `argv` dan `envp` sendiri.
+pub fn spawn_with(path: &str, argv: &[&str], envp: &[&str]) -> Result<Child, SpawnError> {
     let archive = INITRAMFS.get().ok_or(SpawnError::NoInitramfs)?;
     let image = cpio::find(archive, path)
         .ok()
@@ -188,11 +232,20 @@ pub fn spawn(path: &str) -> Result<Child, SpawnError> {
         .data;
 
     let mut space = AddressSpace::new().map_err(|_| SpawnError::OutOfMemory)?;
-    let ctx = loader::load(&mut space, image).map_err(SpawnError::Load)?;
+    let ctx = loader::load(&mut space, image, argv, envp).map_err(SpawnError::Load)?;
     let process = Arc::new(Process {
         pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
         name: String::from(path.rsplit('/').next().unwrap_or(path)),
         kill_requested: AtomicBool::new(false),
+        signals: SpinLock::new(SignalState {
+            actions: [SigAction::default(); 64],
+            mask: 0,
+            alt_stack: AltStack {
+                base: 0,
+                flags: SS_DISABLE,
+                size: 0,
+            },
+        }),
         line: SpinLock::new(Vec::new()),
         captured: SpinLock::new(Vec::new()),
     });
@@ -213,7 +266,7 @@ async fn run_user_thread(
 ) -> ExitStatus {
     let mut slice_start = time::ticks();
     let status = loop {
-        if process.kill_requested.load(Ordering::Relaxed) {
+        if process.is_killed() {
             break ExitStatus::Killed(KillReason::Requested);
         }
         space.activate();

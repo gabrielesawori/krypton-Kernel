@@ -1,0 +1,8 @@
+[package]
+name = "musl-hello"
+description = "Unmodified Rust std hello world, statically linked with musl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false

@@ -274,8 +274,15 @@ dicatat sebagai baseline.
 - syscall `write`, `getpid`, `sched_yield`, `exit`, dan `exit_group`.
 
 Program yang fault dibunuh tanpa menjatuhkan kernel, dan program yang
-berputar tanpa henti di-preempt oleh timer. Berikutnya: auxv, `brk`, `mmap`,
-`arch_prctl`, dan syscall lain untuk musl hello world.
+berputar tanpa henti di-preempt oleh timer.
+
+Loader kini mendukung static-pie dan stack awal lengkap (argv, envp, auxv),
+address space mencatat VMA (`brk`, `mmap` anonim, `munmap`, `mprotect`,
+`madvise`), dan syscall untuk TLS, sinyal (pengaturan), `poll`, `writev`,
+`clock_gettime`, serta `getrandom` sudah ada. **Kriteria pertama v0.3
+tercapai:** hello world Rust std yang di-link statis dengan musl berjalan
+tanpa modifikasi. Berikutnya: input konsol, `fork` dengan copy-on-write,
+`execve`, `wait4`, page fault async, lalu busybox `sh`.
 
 **Cakupan:** entry `syscall`/`sysret` (dengan fallback ke `iretq` untuk RIP
 non-kanonik); `UserContext::enter_user()`; address space per proses; ELF loader

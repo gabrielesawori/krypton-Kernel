@@ -15,7 +15,8 @@ sebuah *future*.
 > framebuffer. Sejak v0.2, pekerjaan kernel berjalan sebagai task async di
 > executor `kasync` (lihat [model async](docs/design/async-model.md)), dan
 > CPU tidur dengan `hlt` saat tidak ada yang siap. Menuju v0.3, kernel sudah
-> menjalankan program pertama di user mode dari initramfs (lihat
+> menjalankan binary Linux biasa (Rust std yang di-link statis dengan musl,
+> tanpa modifikasi) dari initramfs di user mode (lihat
 > [user mode](docs/design/user-mode.md)). Rencana lengkap menuju v1.0 ada di
 > [ROADMAP.md](ROADMAP.md).
 
@@ -64,7 +65,7 @@ Jalankan `cargo xtask help` untuk semua opsi.
 | `crates/console/` | Konsol teks di atas framebuffer, dengan font Spleen 8x16; diuji di host |
 | `crates/kasync/` | Runtime async kernel: task, executor, timer wheel, `sleep`/`timeout`, primitif sync (`Mutex`, `RwLock`, `Semaphore`, channel, ...), task dump; diuji di host dan dengan loom |
 | `crates/ktest/` | Registri tes in-kernel (makro `ktest!`) |
-| `userland/` | Program user (ring 3) yang dimasukkan ke initramfs; workspace terpisah |
+| `userland/` | Program user (ring 3) yang dimasukkan ke initramfs: program uji tanpa libc, dan `userland/musl/` berisi program Linux biasa (Rust std + musl) |
 | `xtask/` | Alat build: kernel, image ISO, QEMU, tes |
 | `ROADMAP.md` | Visi, desain async, dan milestone menuju v1.0 |
 

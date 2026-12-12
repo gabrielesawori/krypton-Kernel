@@ -1,5 +1,6 @@
 [toolchain]
 channel = "1.98.0"
 components = ["rustfmt", "clippy"]
-targets = ["x86_64-unknown-none"]
+# `x86_64-unknown-linux-musl` membangun program uji Linux di `userland/musl`.
+targets = ["x86_64-unknown-none", "x86_64-unknown-linux-musl"]
 profile = "minimal"

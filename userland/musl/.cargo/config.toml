@@ -1,0 +1,4 @@
+# Lebih dekat daripada `userland/.cargo/config.toml`, jadi target ini yang
+# dipakai. Hasilnya static-pie: default target musl di Rust.
+[build]
+target = "x86_64-unknown-linux-musl"

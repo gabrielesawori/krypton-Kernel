@@ -111,28 +111,74 @@ proses itu, lalu menyalin lewat direct map. Akibatnya:
 - SMEP dan SMAP bisa dinyalakan tanpa biaya.
 
 Saat proses selesai, `AddressSpace` membebaskan semua halaman dan page table
-separuh bawah. Tes `hello` memeriksa tidak ada frame yang bocor.
+separuh bawah. Tes `hello` dan `musl-hello` memeriksa tidak ada frame yang
+bocor.
+
+### Wilayah memori
+
+Address space mencatat wilayah (VMA) yang dipakai program: image, stack,
+heap `brk`, dan pemetaan `mmap` anonim. Tata letaknya:
+
+| Alamat | Isi |
+|---|---|
+| `0x40_0000` | executable biasa (`ET_EXEC`) |
+| `0x5555_5540_0000` | executable static-pie (`ET_DYN`), seperti `ELF_ET_DYN_BASE` di Linux |
+| setelah image | heap `brk`, tumbuh ke atas |
+| di bawah stack | `mmap`, dicari dari atas ke bawah |
+| `0x7fff_ffff_f000` | ujung atas stack awal (256 KiB) |
+
+Halaman diberi frame saat wilayahnya dibuat, kecuali halaman `PROT_NONE`,
+jadi reservasi besar dan guard page tidak memakan memori. Halaman yang
+di-`mprotect` menjadi `PROT_NONE` tetap dipetakan tanpa bit USER: isinya
+terjaga, dan user maupun `copy_*_user` tidak bisa menyentuhnya.
+`MADV_DONTNEED` mengisi nol halaman anonim, seperti yang dijanjikan Linux.
 
 ## Syscall
 
 ABI syscall Linux x86_64: nomor di RAX, argumen di RDI, RSI, RDX, R10, R8,
-R9, hasil di RAX (-1 sampai -4095 berarti `-errno`). Yang sudah ada:
-`write` (stdout/stderr ke log kernel), `getpid`, `sched_yield`, `exit`, dan
-`exit_group`. Syscall lain mengembalikan `ENOSYS`.
+R9, hasil di RAX (-1 sampai -4095 berarti `-errno`). Syscall lain
+mengembalikan `ENOSYS`.
+
+| Kelompok | Syscall |
+|---|---|
+| I/O konsol (fd 0–2) | `read` (selalu akhir file untuk sekarang), `write`, `writev`, `poll`, `ioctl(TIOCGWINSZ)`, `fcntl` |
+| Memori | `brk`, `mmap` (anonim), `munmap`, `mprotect`, `madvise` |
+| Sinyal | `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`: pengaturan disimpan dan dilaporkan kembali, pengiriman sinyal menyusul |
+| Thread dan proses | `arch_prctl` (FS/GS untuk TLS), `set_tid_address`, `getpid`, `gettid`, `getppid`, `getuid` dan kawan-kawan, `sched_yield`, `exit`, `exit_group` |
+| Lain-lain | `clock_gettime`, `getrandom` |
+
+Daftar ini dipilih dari jalur startup musl dan std Rust. musl menyiapkan TLS
+dengan `arch_prctl` dan `set_tid_address`; std Rust memeriksa fd standar
+dengan `poll`, memasang handler SIGPIPE dan SIGSEGV dengan `rt_sigaction`, dan
+menyiapkan stack alternatif dengan `mmap`, `mprotect`, dan `sigaltstack`.
+Sebagian jalur itu berakhir dengan `abort()` jika syscall gagal, jadi
+"`ENOSYS` lalu lanjut" tidak cukup.
 
 ## Program dan initramfs
 
-Program user ada di workspace terpisah `userland/`, dibangun untuk ring 3
-(code model `small`, dimuat di 0x400000). `cargo xtask` membangunnya,
-mengemasnya menjadi initramfs cpio newc (crate `cpio`), lalu memasang arsip
-itu sebagai modul Limine. Kernel memuat ELF statis dari initramfs dengan
-crate `elf`, memetakan segmennya dengan izin dari program header, dan
-menyiapkan stack awal menurut ABI System V.
+Ada dua workspace program user:
+
+- `userland/`: program uji kecil tanpa libc (`no_std`), dimuat di
+  `0x40_0000`, untuk menguji kernel langsung lewat syscall mentah;
+- `userland/musl/`: program Linux biasa (Rust std, di-link statis dengan
+  musl) yang dibangun tanpa modifikasi apa pun untuk Krypton. Target musl
+  Rust menghasilkan static-pie.
+
+`cargo xtask` membangun keduanya, mengemasnya menjadi initramfs cpio newc
+(crate `cpio`), lalu memasang arsip itu sebagai modul Limine. Kernel memuat
+ELF statis dari initramfs dengan crate `elf`. Executable static-pie dimuat di
+`0x5555_5540_0000` dan memperbaiki relokasinya sendiri saat mulai, jadi
+kernel tidak perlu memproses relokasi.
+
+Stack awal mengikuti ABI System V: `argc`, `argv`, `envp`, lalu auxv berisi
+`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_BASE`, `AT_ENTRY`,
+`AT_UID`/`AT_GID`, `AT_SECURE`, `AT_HWCAP`, `AT_CLKTCK`, `AT_RANDOM` (16 byte
+acak), `AT_EXECFN`, dan `AT_PLATFORM`.
 
 ## Belum ada
 
-- auxv lengkap, `brk`, `mmap`, `arch_prctl`, dan syscall lain yang dibutuhkan
-  musl (putaran berikutnya di v0.3);
+- input konsol (`read` dari keyboard atau serial);
 - `fork` dengan copy-on-write, `execve`, dan `wait4`;
 - page fault user yang ditangani secara async (stack tumbuh, demand paging);
-- sinyal.
+- pemetaan file (`mmap` dengan fd), menunggu VFS;
+- pengiriman sinyal.

@@ -15,6 +15,7 @@ mod mm;
 mod panic;
 mod platform;
 mod process;
+mod random;
 mod sync;
 mod tasks;
 mod time;
@@ -28,10 +29,10 @@ mod qemu;
 
 use ::mm::GuardedStack;
 
-/// Program user pertama yang dijalankan setelah boot. Akan menjadi `/init`
-/// dari initramfs begitu ada shell (v0.3).
+/// Program user pertama yang dijalankan setelah boot: binary Linux biasa
+/// (Rust std + musl). Akan menjadi `/init` dari initramfs begitu ada shell.
 #[cfg(not(feature = "ktest"))]
-const INIT: &str = "/bin/hello";
+const INIT: &str = "/bin/musl-hello";
 
 /// Ukuran stack kernel bootstrap processor.
 const BOOT_STACK_SIZE: usize = 256 * 1024;

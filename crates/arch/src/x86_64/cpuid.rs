@@ -9,6 +9,7 @@ const LEAF_EXTENDED_MAX: u32 = 0x8000_0000;
 const LEAF_POWER: u32 = 0x8000_0007;
 
 const FEATURES_EDX_PAT: u32 = 1 << 16;
+const FEATURES_ECX_RDRAND: u32 = 1 << 30;
 const FEATURES_ECX_X2APIC: u32 = 1 << 21;
 const FEATURES_ECX_TSC_DEADLINE: u32 = 1 << 24;
 const POWER_EDX_INVARIANT_TSC: u32 = 1 << 8;
@@ -21,6 +22,16 @@ fn max_leaf() -> u32 {
 
 fn max_extended_leaf() -> u32 {
     __cpuid(LEAF_EXTENDED_MAX).eax
+}
+
+/// CPU punya instruksi `rdrand`.
+pub fn has_rdrand() -> bool {
+    __cpuid(LEAF_FEATURES).ecx & FEATURES_ECX_RDRAND != 0
+}
+
+/// Bit fitur CPUID leaf 1 di EDX, untuk `AT_HWCAP`.
+pub fn hwcap() -> u32 {
+    __cpuid(LEAF_FEATURES).edx
 }
 
 /// CPU punya Page Attribute Table.
