@@ -288,10 +288,18 @@ Sesudahnya: `fork` dengan copy-on-write (refcount per frame), demand paging
 `execve`, `wait4` dengan pohon proses (zombie, anak yatim pindah ke init),
 `kill`, process group dan session. Sebagian TTY dari v0.6 dimajukan karena
 shell butuh input: konsol serial dengan line discipline (mode kanonik dan
-raw, echo, `termios`), foreground process group, dan `^C`. Shell mini
-(`minish`, Rust std + musl) kini menjadi init dan menjalankan program dari
-initramfs dengan job control sederhana. Berikutnya: VFS minimal di atas
-initramfs (`open`, `stat`, `getdents64`) supaya busybox `sh` bisa berjalan.
+raw, echo, `termios`), foreground process group, dan `^C`.
+
+Terakhir, sebagian v0.4 dimajukan dalam bentuk minimal: pohon file
+hanya-baca yang dibangun dari initramfs (crate `vfs`: direktori, file,
+symlink, dan perangkat karakter `/dev/console`, `/dev/tty`, `/dev/null`,
+`/dev/zero`), tabel fd per proses, cwd, dan syscall `openat`, keluarga
+`stat`, `getdents64`, `lseek`, `dup*`, `chdir`/`getcwd`, `readlink`, serta
+`access`. Busybox 1.38 dibangun dari source (statis, musl) oleh `xtask`, dan
+`sh` miliknya menjadi init. **Kriteria kedua v0.3 tercapai:** `sh` dari
+busybox statis menampilkan prompt dari initramfs dan menjalankan applet
+serta program lain di `/bin`. **Semua kriteria v0.3 sudah terpenuhi.**
+Berikutnya: v0.4.
 
 **Cakupan:** entry `syscall`/`sysret` (dengan fallback ke `iretq` untuk RIP
 non-kanonik); `UserContext::enter_user()`; address space per proses; ELF loader
@@ -314,6 +322,11 @@ procfs dasar; pipe; `openat`, `close`, `getdents64`, `stat`/`fstat`/`newfstatat`
 
 **Selesai jika:** shell busybox interaktif lewat serial bisa menjalankan `ls`,
 `cat`, `echo`, `mkdir`, redirect, dan pipeline (`ls | grep x`).
+
+**Titik awal:** v0.3 sudah punya tabel fd, cwd, dan syscall file di atas
+pohon hanya-baca dari initramfs. Pohon itu akan diganti VFS sungguhan
+(inode, dentry, mount) dengan initramfs yang diekstrak ke tmpfs, sehingga
+file bisa dibuat dan ditulis.
 
 ### v0.5: SMP dan scheduler
 

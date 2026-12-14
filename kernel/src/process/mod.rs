@@ -30,7 +30,8 @@ use kasync::{JoinHandle, yield_now};
 use self::address_space::{Access, AddressSpace};
 pub use self::loader::LoadError;
 use self::syscall::Flow;
-use crate::sync::{Once, SpinLock};
+use crate::fs::{self, FdTable, File};
+use crate::sync::SpinLock;
 use crate::{tasks, time, tty};
 
 pub const SIGINT: u32 = 2;
@@ -57,30 +58,26 @@ const CAPTURE_LIMIT: usize = 4096;
 /// supaya tidak berputar.
 const REPEATED_FAULT_LIMIT: u32 = 3;
 
-static INITRAMFS: Once<&'static [u8]> = Once::new();
 static NEXT_PID: AtomicU32 = AtomicU32::new(1);
 /// Semua proses yang masih ada (berjalan atau zombie), menurut pid.
 static PROCESSES: SpinLock<BTreeMap<u32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
 
-/// Mencatat arsip initramfs dari bootloader.
-pub fn init(initramfs: Option<&'static [u8]>) {
-    if let Some(archive) = initramfs {
-        let files = cpio::entries(archive)
-            .filter(|e| e.is_ok_and(|e| e.is_file()))
-            .count();
-        log::info!("initramfs: {files} files");
-        INITRAMFS.set(archive);
-    }
+/// Mengapa sebuah path tidak bisa dijalankan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramError {
+    Lookup(vfs::Error),
+    /// Bukan file biasa, atau tidak punya bit izin eksekusi (`EACCES`).
+    NotExecutable,
 }
 
-/// Isi file `path` di initramfs.
-fn find_program(path: &str) -> Option<&'static [u8]> {
-    let archive = INITRAMFS.get()?;
-    cpio::find(archive, path)
-        .ok()
-        .flatten()
-        .filter(|e| e.is_file())
-        .map(|e| e.data)
+/// Isi file program `path` (relatif terhadap direktori `cwd`), mengikuti
+/// symlink seperti `execve`.
+fn find_program(cwd: &str, path: &str) -> Result<&'static [u8], ProgramError> {
+    let resolved = fs::lookup(cwd, path, true).map_err(ProgramError::Lookup)?;
+    match resolved.node.kind {
+        vfs::NodeKind::File(data) if resolved.node.permissions & 0o111 != 0 => Ok(data),
+        _ => Err(ProgramError::NotExecutable),
+    }
 }
 
 /// Alasan proses dihentikan.
@@ -152,8 +149,8 @@ impl fmt::Display for ExitStatus {
 
 #[derive(Debug)]
 pub enum SpawnError {
-    NoInitramfs,
     NotFound,
+    NotExecutable,
     Load(LoadError),
     OutOfMemory,
 }
@@ -161,8 +158,8 @@ pub enum SpawnError {
 impl fmt::Display for SpawnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoInitramfs => f.write_str("no initramfs"),
             Self::NotFound => f.write_str("no such file"),
+            Self::NotExecutable => f.write_str("not an executable file"),
             Self::Load(error) => write!(f, "{error}"),
             Self::OutOfMemory => f.write_str("out of memory"),
         }
@@ -244,6 +241,11 @@ pub struct Process {
     pgid: AtomicU32,
     sid: AtomicU32,
     pub signals: SpinLock<SignalState>,
+    /// fd terbuka. Dikosongkan saat proses selesai.
+    pub files: SpinLock<FdTable>,
+    /// Direktori kerja: path kanonik absolut.
+    pub cwd: SpinLock<String>,
+    pub umask: AtomicU32,
     /// Awal output proses dan keturunannya (anak hasil `fork` mewarisi
     /// stdout yang sama), untuk diperiksa tes.
     captured: Arc<SpinLock<Vec<u8>>>,
@@ -267,6 +269,20 @@ impl Process {
                 Arc::new(SpinLock::new(Vec::new())),
             ),
         };
+        // Anak mewarisi fd (menunjuk file terbuka yang sama), cwd, dan umask.
+        // Proses dari kernel mendapat konsol di fd 0, 1, dan 2.
+        let (files, cwd, umask) = match parent {
+            Some(parent) => (
+                parent.files.lock().clone(),
+                parent.cwd.lock().clone(),
+                parent.umask.load(Ordering::Relaxed),
+            ),
+            None => (
+                FdTable::with_stdio(File::console()),
+                String::from("/"),
+                0o022,
+            ),
+        };
         let process = Arc::new(Self {
             pid,
             name: SpinLock::new(String::from(name)),
@@ -279,6 +295,9 @@ impl Process {
             pgid: AtomicU32::new(pgid),
             sid: AtomicU32::new(sid),
             signals: SpinLock::new(signals),
+            files: SpinLock::new(files),
+            cwd: SpinLock::new(cwd),
+            umask: AtomicU32::new(umask),
             captured,
         });
         PROCESSES.lock().insert(pid, Arc::downgrade(&process));
@@ -337,7 +356,7 @@ impl Process {
             SIG_IGN => {}
             SIG_DFL if default_terminates(signal) => self.terminate(signal),
             SIG_DFL => {}
-            _ => log::debug!(
+            _ => log::trace!(
                 "pid {}: handler for signal {signal} not delivered (not supported yet)",
                 self.pid
             ),
@@ -407,15 +426,15 @@ pub fn spawn(path: &str) -> Result<Child, SpawnError> {
 /// Seperti [`spawn`], dengan `argv` dan `envp` sendiri. Proses baru memulai
 /// session sendiri dan menjadi process group di depan konsol.
 pub fn spawn_with(path: &str, argv: &[&str], envp: &[&str]) -> Result<Child, SpawnError> {
-    if INITRAMFS.get().is_none() {
-        return Err(SpawnError::NoInitramfs);
-    }
-    let image = find_program(path).ok_or(SpawnError::NotFound)?;
+    let image = find_program("/", path).map_err(|error| match error {
+        ProgramError::Lookup(_) => SpawnError::NotFound,
+        ProgramError::NotExecutable => SpawnError::NotExecutable,
+    })?;
     let mut space = AddressSpace::new().map_err(|_| SpawnError::OutOfMemory)?;
     let ctx = loader::load(&mut space, image, argv, envp).map_err(SpawnError::Load)?;
     let process = Process::new(path.rsplit('/').next().unwrap_or(path), None);
     tty::set_foreground_group(process.pgid());
-    log::debug!(
+    log::trace!(
         "process {} ({}) started from {path}",
         process.pid,
         process.name()
@@ -502,10 +521,12 @@ async fn run_user_thread(
             slice_start = time::ticks();
         }
     };
-    // Memori dibebaskan sebelum induk diberi tahu, jadi `wait4` yang kembali
-    // berarti memori anak sudah kembali.
+    // Memori dibebaskan dan fd ditutup sebelum induk diberi tahu, jadi
+    // `wait4` yang kembali berarti sumber daya anak sudah kembali.
     drop(space);
-    log::debug!("process {} ({}) {status}", process.pid, process.name());
+    let files = core::mem::take(&mut *process.files.lock());
+    drop(files);
+    log::trace!("process {} ({}) {status}", process.pid, process.name());
     exit(&process, status);
     status
 }

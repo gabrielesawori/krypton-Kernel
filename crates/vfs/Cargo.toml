@@ -1,0 +1,11 @@
+[package]
+name = "vfs"
+description = "Krypton in-memory file tree, Unix path resolution, and Linux stat/dirent encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true

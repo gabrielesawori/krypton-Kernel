@@ -9,6 +9,7 @@ extern crate alloc;
 
 mod boot;
 mod drivers;
+mod fs;
 mod irq;
 mod logger;
 mod mm;
@@ -30,10 +31,10 @@ mod qemu;
 
 use ::mm::GuardedStack;
 
-/// Program user pertama (pid 1): shell mini (Rust std + musl) di konsol
-/// serial. Busybox `sh` menggantikannya setelah ada VFS.
+/// Calon program pertama (pid 1), dicoba berurutan seperti di Linux. Dengan
+/// initramfs bawaan, yang terpilih adalah `sh` dari busybox.
 #[cfg(not(feature = "ktest"))]
-const INIT: &str = "/bin/minish";
+const INIT_CANDIDATES: &[&str] = &["/init", "/sbin/init", "/etc/init", "/bin/init", "/bin/sh"];
 
 /// Ukuran stack kernel bootstrap processor.
 const BOOT_STACK_SIZE: usize = 256 * 1024;
@@ -79,7 +80,9 @@ extern "C" fn kernel_main() -> ! {
         }
     }
 
-    process::init(boot_info.initramfs);
+    if let Some(archive) = boot_info.initramfs {
+        fs::init(archive);
+    }
     let (smep, smap) = arch::x86_64::user::protections();
     log::info!(
         "CPU: SMEP {}, SMAP {}",
@@ -100,15 +103,19 @@ extern "C" fn kernel_main() -> ! {
     #[cfg(not(feature = "ktest"))]
     {
         tasks::spawn(async {
-            log::info!("boot complete; starting {INIT}");
-            match process::spawn(INIT) {
-                Ok(init) => {
-                    let pid = init.process.pid;
-                    let status = init.exit.await;
-                    log::info!("{INIT} (pid {pid}) {status}; nothing left to run");
+            for &path in INIT_CANDIDATES {
+                match process::spawn(path) {
+                    Ok(init) => {
+                        log::info!("boot complete; started {path} as pid {}", init.process.pid);
+                        let status = init.exit.await;
+                        log::info!("{path} {status}; nothing left to run");
+                        return;
+                    }
+                    Err(process::SpawnError::NotFound) => {}
+                    Err(error) => log::error!("cannot start {path}: {error}"),
                 }
-                Err(error) => log::error!("cannot start {INIT}: {error}"),
             }
+            log::error!("no init found (tried {})", INIT_CANDIDATES.join(", "));
         });
         tasks::run()
     }

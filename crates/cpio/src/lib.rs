@@ -24,6 +24,7 @@ const MODE_TYPE: u32 = 0o170_000;
 const MODE_FILE: u32 = 0o100_000;
 const MODE_DIR: u32 = 0o040_000;
 const MODE_SYMLINK: u32 = 0o120_000;
+const MODE_CHAR_DEVICE: u32 = 0o020_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -53,10 +54,17 @@ pub struct Entry<'a> {
     /// Path relatif, misalnya `bin/sh` (tanpa `/` di depan).
     pub name: &'a str,
     pub mode: u32,
+    /// Isi file, atau target untuk symlink.
     pub data: &'a [u8],
+    /// Nomor perangkat `(major, minor)` untuk node perangkat.
+    pub rdev: (u32, u32),
 }
 
 impl Entry<'_> {
+    pub fn is_char_device(&self) -> bool {
+        self.mode & MODE_TYPE == MODE_CHAR_DEVICE
+    }
+
     pub fn is_file(&self) -> bool {
         self.mode & MODE_TYPE == MODE_FILE
     }
@@ -133,7 +141,12 @@ impl<'a> Entries<'a> {
         if name == TRAILER {
             return Ok(None);
         }
-        Ok(Some(Entry { name, mode, data }))
+        Ok(Some(Entry {
+            name,
+            mode,
+            data,
+            rdev: (fields[9], fields[10]),
+        }))
     }
 }
 
@@ -185,7 +198,32 @@ impl Builder {
         self.add(name, MODE_FILE | (permissions & 0o7777), data)
     }
 
+    /// Menambah symlink `name` yang menunjuk ke `target`.
+    pub fn add_symlink(&mut self, name: &str, target: &str) -> &mut Self {
+        self.add(name, MODE_SYMLINK | 0o777, target.as_bytes())
+    }
+
+    /// Menambah node perangkat karakter, seperti `mknod name c major minor`.
+    pub fn add_char_device(
+        &mut self,
+        name: &str,
+        permissions: u32,
+        major: u32,
+        minor: u32,
+    ) -> &mut Self {
+        self.add_with_rdev(
+            name,
+            MODE_CHAR_DEVICE | (permissions & 0o7777),
+            &[],
+            (major, minor),
+        )
+    }
+
     fn add(&mut self, name: &str, mode: u32, data: &[u8]) -> &mut Self {
+        self.add_with_rdev(name, mode, data, (0, 0))
+    }
+
+    fn add_with_rdev(&mut self, name: &str, mode: u32, data: &[u8], rdev: (u32, u32)) -> &mut Self {
         self.next_inode += 1;
         let name_size = name.len() + 1;
         let fields = [
@@ -196,10 +234,10 @@ impl Builder {
             if mode & MODE_TYPE == MODE_DIR { 2 } else { 1 },
             0, // mtime
             u32::try_from(data.len()).expect("file too large for cpio"),
-            0,
-            0,
-            0,
-            0,
+            0, // devmajor
+            0, // devminor
+            rdev.0,
+            rdev.1,
             u32::try_from(name_size).expect("name too long"),
             0, // check
         ];
@@ -238,7 +276,9 @@ mod tests {
         builder
             .add_dir("bin")
             .add_file("bin/hello", 0o755, b"\x7fELF...")
-            .add_file("etc/motd", 0o644, b"hi");
+            .add_file("etc/motd", 0o644, b"hi")
+            .add_symlink("bin/hi", "hello")
+            .add_char_device("dev/null", 0o666, 1, 3);
         builder.finish()
     }
 
@@ -247,12 +287,16 @@ mod tests {
         let archive = sample();
         assert!(archive.len().is_multiple_of(4));
         let entries: Vec<_> = entries(&archive).map(Result::unwrap).collect();
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 5);
         assert!(entries[0].is_dir() && entries[0].name == "bin");
         assert!(entries[1].is_file());
         assert_eq!(entries[1].mode & 0o7777, 0o755);
         assert_eq!(entries[1].data, b"\x7fELF...");
         assert_eq!(entries[2].data, b"hi");
+        assert!(entries[3].is_symlink());
+        assert_eq!(entries[3].data, b"hello");
+        assert!(entries[4].is_char_device());
+        assert_eq!((entries[4].rdev, entries[4].mode & 0o7777), ((1, 3), 0o666));
 
         assert_eq!(
             find(&archive, "/bin/hello").unwrap().unwrap().data,

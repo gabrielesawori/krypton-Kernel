@@ -209,6 +209,32 @@ ktest::ktest! {
         assert_no_frame_leak(frames_before);
     }
 
+    fn file_syscalls_follow_linux_semantics() {
+        let frames_before = frame::stats().free_frames;
+        let (status, output) = run("/bin/files");
+        let output = alloc::string::String::from_utf8(output).expect("UTF-8");
+        assert_eq!(status, ExitStatus::Exited(0), "output:\n{output}");
+        assert_eq!(output, "files ok\n");
+        assert_no_frame_leak(frames_before);
+    }
+
+    fn busybox_sh_runs_commands_from_the_initramfs() {
+        reset_tty();
+        let frames_before = frame::stats().free_frames;
+        let shell = spawn("/bin/sh").expect("spawn");
+        // `hello` dicari lewat `PATH` bawaan busybox; `/usr/bin` adalah
+        // symlink ke `/bin`.
+        crate::tty::inject(b"echo hi-$((6*7))\nls /usr/bin/\nhello\ncd /usr/bin; pwd -P\nexit 7\n");
+        let status = block_on(shell.exit);
+        let output = alloc::string::String::from_utf8(shell.process.output()).expect("UTF-8");
+        assert_eq!(status, ExitStatus::Exited(7), "output:\n{output}");
+        for expected in ["hi-42\n", "busybox", "Hello from user space!\n", "/bin\n"] {
+            assert!(output.contains(expected), "missing {expected:?} in:\n{output}");
+        }
+        reset_tty();
+        assert_no_frame_leak(frames_before);
+    }
+
     fn missing_programs_are_reported() {
         assert!(matches!(spawn("/bin/does-not-exist"), Err(SpawnError::NotFound)));
     }

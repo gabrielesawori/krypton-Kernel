@@ -1,8 +1,12 @@
-//! TLS, jam, dan bilangan acak.
+//! TLS, jam, tidur, identitas sistem, dan bilangan acak.
+
+use core::time::Duration;
 
 use arch::x86_64::user::{USER_END, UserContext};
+use kasync::{Either, select};
 
-use super::{Errno, SysResult, write_user};
+use super::{Errno, SysResult, read_user, write_user};
+use crate::process::Process;
 use crate::process::address_space::AddressSpace;
 use crate::{random, time};
 
@@ -72,4 +76,75 @@ pub fn getrandom(space: &mut AddressSpace, buffer: u64, len: u64) -> SysResult {
         done += n as u64;
     }
     Ok(len)
+}
+
+/// Membaca `struct timespec { tv_sec, tv_nsec }` yang sah sebagai durasi.
+fn read_timespec(space: &mut AddressSpace, addr: u64) -> Result<Duration, Errno> {
+    let bytes: [u8; 16] = read_user(space, addr)?;
+    let seconds = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let nanos = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+        return Err(Errno::Inval);
+    }
+    Ok(Duration::new(seconds as u64, nanos as u32))
+}
+
+/// Tidur selama `duration`; `EINTR` jika proses dihentikan lebih dulu.
+async fn sleep(process: &Process, duration: Duration) -> SysResult {
+    match select(kasync::sleep(duration), process.killed.wait()).await {
+        Either::Left(()) => Ok(0),
+        Either::Right(()) => Err(Errno::Intr),
+    }
+}
+
+/// `nanosleep(req, rem)`. Tidur adalah `.await` biasa: task lain berjalan
+/// selama itu.
+pub async fn nanosleep(process: &Process, space: &mut AddressSpace, request: u64) -> SysResult {
+    let duration = read_timespec(space, request)?;
+    sleep(process, duration).await
+}
+
+/// `clock_nanosleep(clock, flags, req, rem)`. Semua jam dihitung dari saat
+/// boot (lihat [`clock_gettime`]), jadi waktu absolut cukup dibandingkan
+/// dengan `uptime`.
+pub async fn clock_nanosleep(
+    process: &Process,
+    space: &mut AddressSpace,
+    clock: u64,
+    flags: u64,
+    request: u64,
+) -> SysResult {
+    const CLOCK_REALTIME: u64 = 0;
+    const CLOCK_MONOTONIC: u64 = 1;
+    const CLOCK_BOOTTIME: u64 = 7;
+    const TIMER_ABSTIME: u64 = 1;
+    if !matches!(clock, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
+        return Err(Errno::Inval);
+    }
+    let time = read_timespec(space, request)?;
+    let duration = if flags & TIMER_ABSTIME != 0 {
+        time.saturating_sub(time::uptime())
+    } else {
+        time
+    };
+    sleep(process, duration).await
+}
+
+/// `uname`: `struct utsname` berisi enam string berukuran 65 byte.
+pub fn uname(space: &mut AddressSpace, buffer: u64) -> SysResult {
+    const FIELD: usize = 65;
+    let fields = [
+        "Krypton",                 // sysname
+        "krypton",                 // nodename
+        env!("CARGO_PKG_VERSION"), // release
+        "#1",                      // version
+        "x86_64",                  // machine
+        "(none)",                  // domainname
+    ];
+    let mut bytes = [0u8; FIELD * 6];
+    for (index, field) in fields.iter().enumerate() {
+        bytes[index * FIELD..index * FIELD + field.len()].copy_from_slice(field.as_bytes());
+    }
+    write_user(space, buffer, &bytes)?;
+    Ok(0)
 }

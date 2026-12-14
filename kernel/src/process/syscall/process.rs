@@ -7,14 +7,12 @@ use alloc::vec::Vec;
 use arch::x86_64::user::UserContext;
 use kasync::{Either, select};
 
-use super::{Errno, SysResult, read_user, write_user};
+use super::{Errno, SysResult, read_c_string, read_path, read_user, write_user};
 use crate::process::address_space::AddressSpace;
-use crate::process::{Process, find_process, find_program, loader, processes_where};
+use crate::process::{Process, ProgramError, find_process, find_program, loader, processes_where};
 
 const SIGCHLD: u64 = 17;
 const WNOHANG: u64 = 1;
-/// Panjang path terpanjang, seperti `PATH_MAX`.
-const PATH_MAX: usize = 4096;
 /// Total panjang argv dan envp untuk `execve`, seperti `ARG_MAX` lama.
 const ARG_MAX: usize = 128 * 1024;
 const MAX_ARGS: usize = 4096;
@@ -43,31 +41,6 @@ pub fn clone(
         return Err(Errno::Nosys);
     }
     fork(process, space, ctx)
-}
-
-/// Membaca string C dari memori user (paling panjang `max` byte).
-fn read_c_string(space: &mut AddressSpace, addr: u64, max: usize) -> Result<String, Errno> {
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 64];
-    loop {
-        // Membaca per potongan, tetapi berhenti di batas halaman supaya string
-        // di ujung wilayah tidak membuat pembacaan melewati wilayah itu.
-        let at = addr + bytes.len() as u64;
-        let to_page_end = (4096 - (at % 4096)) as usize;
-        let len = chunk.len().min(to_page_end);
-        space
-            .copy_from_user(at, &mut chunk[..len])
-            .map_err(|_| Errno::Fault)?;
-        if let Some(nul) = chunk[..len].iter().position(|&b| b == 0) {
-            bytes.extend_from_slice(&chunk[..nul]);
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..len]);
-        if bytes.len() > max {
-            return Err(Errno::Toobig);
-        }
-    }
-    String::from_utf8(bytes).map_err(|_| Errno::Noent)
 }
 
 /// Membaca array pointer string (argv atau envp) yang diakhiri NULL.
@@ -103,11 +76,15 @@ pub fn execve(
     argv: u64,
     envp: u64,
 ) -> SysResult {
-    let path = read_c_string(space, path, PATH_MAX)?;
+    let path = read_path(space, path)?;
     let mut budget = ARG_MAX;
     let args = read_string_array(space, argv, &mut budget)?;
     let env = read_string_array(space, envp, &mut budget)?;
-    let image = find_program(&path).ok_or(Errno::Noent)?;
+    let cwd = process.cwd.lock().clone();
+    let image = find_program(&cwd, &path).map_err(|error| match error {
+        ProgramError::Lookup(error) => Errno::from(error),
+        ProgramError::NotExecutable => Errno::Acces,
+    })?;
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env_refs: Vec<&str> = env.iter().map(String::as_str).collect();
@@ -123,9 +100,10 @@ pub fn execve(
     // Titik tanpa kembali: program lama diganti.
     *space = new_space;
     *ctx = new_ctx;
+    process.files.lock().close_on_exec();
     *process.name.lock() = String::from(path.rsplit('/').next().unwrap_or(&path));
     process.signals.lock().reset_for_exec();
-    log::debug!("process {} exec {path}", process.pid);
+    log::trace!("process {} exec {path}", process.pid);
     Ok(0)
 }
 
@@ -208,6 +186,20 @@ pub fn kill(process: &Process, pid: u64, signal: u64) -> SysResult {
         }
     }
     Ok(0)
+}
+
+/// `tgkill(tgid, tid, sig)` (dan `tkill`, dengan `tgid` proses ini). Setiap
+/// proses masih punya satu thread dengan tid sama dengan pid-nya, jadi
+/// sinyal ke thread sama dengan sinyal ke prosesnya.
+pub fn tgkill(process: &Process, tgid: u64, tid: u64, signal: u64) -> SysResult {
+    let (tgid, tid) = (tgid as i32, tid as i32);
+    if tgid <= 0 || tid <= 0 {
+        return Err(Errno::Inval);
+    }
+    if tgid != tid {
+        return Err(Errno::Srch);
+    }
+    kill(process, tid as u64, signal)
 }
 
 /// `setpgid(pid, pgid)`: hanya untuk proses ini atau anaknya, di session

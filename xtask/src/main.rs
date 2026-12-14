@@ -17,7 +17,7 @@ const KERNEL_PACKAGE: &str = "krypton";
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 /// Crate yang dikompilasi untuk target bare-metal, jadi juga dicek clippy untuk target itu.
 const KERNEL_CRATES: &[&str] = &[
-    "krypton", "acpi", "arch", "console", "cpio", "elf", "kasync", "ktest", "mm", "tty",
+    "krypton", "acpi", "arch", "console", "cpio", "elf", "kasync", "ktest", "mm", "tty", "vfs",
 ];
 
 /// Program user di `userland/` yang dimasukkan ke `/bin` di initramfs.
@@ -34,12 +34,19 @@ const USER_PROGRAMS: &[&str] = &[
     "fork",
     "stack",
     "ttyread",
+    "files",
 ];
 
 /// Program Linux biasa (Rust std + musl, static-pie) di `userland/musl/`,
 /// juga dimasukkan ke `/bin`.
 const MUSL_PROGRAMS: &[&str] = &["musl-hello", "minish"];
 const MUSL_TARGET: &str = "x86_64-unknown-linux-musl";
+
+/// Busybox dibangun dari source (statis, musl) dengan konfigurasi di
+/// `userland/busybox/config`.
+const BUSYBOX_VERSION: &str = "1.38.0";
+/// SHA-256 tarball, sama dengan `busybox-1.38.0.tar.bz2.sha256` resmi.
+const BUSYBOX_SHA256: &str = "34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2";
 
 const LIMINE_VERSION: &str = "11.4.1";
 const LIMINE_REPO: &str = "https://github.com/Limine-Bootloader/Limine.git";
@@ -281,8 +288,27 @@ const USER_WORKSPACES: &[(&str, &str, &[&str])] = &[
 
 /// Membangun program user lalu mengemasnya menjadi initramfs (cpio newc).
 fn build_initramfs(paths: &Paths) -> Result<PathBuf> {
+    let (busybox, applets) = build_busybox(paths)?;
+
     let mut archive = cpio::Builder::new();
-    archive.add_dir("bin");
+    archive
+        .add_dir("bin")
+        .add_dir("dev")
+        .add_dir("usr")
+        // Seperti `mknod`; nomornya mengikuti Linux (lihat `Device` di
+        // kernel).
+        .add_char_device("dev/console", 0o600, 5, 1)
+        .add_char_device("dev/tty", 0o666, 5, 0)
+        .add_char_device("dev/null", 0o666, 1, 3)
+        .add_char_device("dev/zero", 0o666, 1, 5)
+        .add_symlink("usr/bin", "../bin");
+
+    let data = fs::read(&busybox).map_err(|e| format!("reading {}: {e}", busybox.display()))?;
+    archive.add_file("bin/busybox", 0o755, &data);
+    for applet in &applets {
+        archive.add_symlink(&format!("bin/{applet}"), "busybox");
+    }
+
     for &(dir, target, programs) in USER_WORKSPACES {
         let mut build = userland_cargo(paths, dir, "build");
         build.arg("--release");
@@ -304,6 +330,161 @@ fn build_initramfs(paths: &Paths) -> Result<PathBuf> {
     fs::write(&initramfs, archive.finish())
         .map_err(|e| format!("writing {}: {e}", initramfs.display()))?;
     Ok(initramfs)
+}
+
+/// Mencari compiler C untuk musl: `KRYPTON_MUSL_CC`, atau `musl-gcc`.
+fn musl_cc() -> Result<String> {
+    let cc = env::var("KRYPTON_MUSL_CC").unwrap_or_else(|_| "musl-gcc".into());
+    match Command::new(&cc).arg("--version").output() {
+        Ok(output) if output.status.success() => Ok(cc),
+        _ => Err(format!(
+            "`{cc}` not found; busybox is built with musl. Install it with\n\
+             \x20 Fedora:        sudo dnf install musl-gcc musl-libc-static\n\
+             \x20 Debian/Ubuntu: sudo apt install musl-tools\n\
+             or set KRYPTON_MUSL_CC to a musl C compiler"
+        )),
+    }
+}
+
+/// Mengunduh source busybox (sekali, dengan verifikasi SHA-256) lalu
+/// membangunnya. Mengembalikan path biner dan nama applet-nya.
+fn build_busybox(paths: &Paths) -> Result<(PathBuf, Vec<String>)> {
+    let cc = musl_cc()?;
+    let name = format!("busybox-{BUSYBOX_VERSION}");
+    let source = paths.build.join(&name);
+    if !source.join("Makefile").exists() {
+        create_dir_all(&paths.build)?;
+        let tarball = paths.build.join(format!("{name}.tar.bz2"));
+        if !tarball.exists() {
+            let partial = paths.build.join(format!("{name}.tar.bz2.part"));
+            let mut curl = Command::new("curl");
+            curl.args(["--fail", "--silent", "--show-error", "--location"])
+                .args(["--retry", "3", "--output"])
+                .arg(&partial)
+                .arg(format!("https://busybox.net/downloads/{name}.tar.bz2"));
+            exec(&mut curl)?;
+            fs::rename(&partial, &tarball)
+                .map_err(|e| format!("renaming {}: {e}", partial.display()))?;
+        }
+        let output = Command::new("sha256sum")
+            .arg(&tarball)
+            .output()
+            .map_err(|e| spawn_error("sha256sum", &e))?;
+        let digest = String::from_utf8_lossy(&output.stdout);
+        let digest = digest.split_whitespace().next().unwrap_or_default();
+        if digest != BUSYBOX_SHA256 {
+            fs::remove_file(&tarball)
+                .map_err(|e| format!("removing {}: {e}", tarball.display()))?;
+            return Err(format!(
+                "{name}.tar.bz2 has SHA-256 {digest}, expected {BUSYBOX_SHA256}; \
+                 deleted it, refusing to build"
+            ));
+        }
+        remove_dir_all_if_exists(&source)?;
+        let mut tar = Command::new("tar");
+        tar.arg("-xjf").arg(&tarball).arg("-C").arg(&paths.build);
+        exec(&mut tar)?;
+    }
+
+    // `.config` dibuat ulang dari fragmen setiap kali fragmen berubah.
+    let fragment_path = paths.root.join("userland").join("busybox").join("config");
+    let fragment = fs::read_to_string(&fragment_path)
+        .map_err(|e| format!("reading {}: {e}", fragment_path.display()))?;
+    let stamp = source.join(".krypton-config");
+    if fs::read_to_string(&stamp).ok().as_deref() != Some(fragment.as_str()) {
+        configure_busybox(&source, &fragment)?;
+        fs::write(&stamp, &fragment).map_err(|e| format!("writing {}: {e}", stamp.display()))?;
+    }
+
+    let jobs = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut make = Command::new("make");
+    make.arg("--silent")
+        .arg("-C")
+        .arg(&source)
+        .arg(format!("-j{jobs}"))
+        .arg(format!("CC={cc}"))
+        .args(["busybox", "busybox.links"]);
+    exec(&mut make)?;
+
+    let links = source.join("busybox.links");
+    let links =
+        fs::read_to_string(&links).map_err(|e| format!("reading {}: {e}", links.display()))?;
+    let applets = links
+        .lines()
+        .filter_map(|line| line.rsplit('/').next())
+        .filter(|applet| !applet.is_empty())
+        .map(String::from)
+        .collect();
+    Ok((source.join("busybox"), applets))
+}
+
+/// Membuat `.config` busybox dari fragmen. `allnoconfig` busybox memaksa
+/// semua opsi menjadi `n` (juga yang diberikan lewat `KCONFIG_ALLCONFIG`),
+/// jadi fragmen digabung setelahnya, lalu `oldconfig` mengisi sub-opsi yang
+/// tidak disebut dengan nilai bawaannya. Setiap baris fragmen diperiksa
+/// masih berlaku setelah itu.
+fn configure_busybox(source: &Path, fragment: &str) -> Result {
+    let wanted: Vec<(&str, &str)> = fragment
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            line.split_once('=')
+                .ok_or(format!("bad busybox config line `{line}`"))
+        })
+        .collect::<Result<_>>()?;
+    let config_line = |name: &str, value: &str| {
+        if value == "n" {
+            format!("# {name} is not set")
+        } else {
+            format!("{name}={value}")
+        }
+    };
+    let make = |target: &str| -> Result {
+        let mut make = Command::new("make");
+        make.arg("--silent")
+            .arg("-C")
+            .arg(source)
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        exec(&mut make)
+    };
+
+    make("allnoconfig")?;
+    let path = source.join(".config");
+    let config =
+        fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let defines = |line: &str, name: &str| {
+        line.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('='))
+            || line == format!("# {name} is not set")
+    };
+    let mut merged: Vec<String> = config
+        .lines()
+        .filter(|line| !wanted.iter().any(|(name, _)| defines(line, name)))
+        .map(String::from)
+        .collect();
+    merged.extend(wanted.iter().map(|(name, value)| config_line(name, value)));
+    fs::write(&path, merged.join("\n") + "\n")
+        .map_err(|e| format!("writing {}: {e}", path.display()))?;
+    make("oldconfig")?;
+
+    let config =
+        fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    for (name, value) in &wanted {
+        let expected = config_line(name, value);
+        // Opsi yang dimatikan boleh hilang sama sekali (tersembunyi).
+        let ok = config.lines().any(|line| line == expected)
+            || (*value == "n" && !config.lines().any(|line| defines(line, name)));
+        if !ok {
+            return Err(format!(
+                "busybox option `{name}={value}` did not take effect \
+                 (unknown option or unmet dependency?)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn build_image(paths: &Paths, opts: &Options, ktest: bool) -> Result<PathBuf> {

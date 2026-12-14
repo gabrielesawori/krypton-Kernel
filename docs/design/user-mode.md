@@ -157,9 +157,11 @@ fault yang perlu membaca dari disk menjadi `.await` di loop yang sama.
 
 Setiap proses punya pid, induk, daftar anak, process group, dan session.
 `fork` membuat proses dan task baru dengan address space copy-on-write dan
-`UserContext` yang sama, kecuali RAX = 0. `execve` membangun address space
-baru dari ELF di initramfs; jika berhasil, address space dan register lama
-diganti, dan pengaturan sinyal kembali ke bawaan kecuali yang diabaikan.
+`UserContext` yang sama, kecuali RAX = 0. Tabel fd dan cwd ikut disalin.
+`execve` mencari program lewat sistem file (path relatif dihitung dari cwd)
+dan membangun address space baru dari ELF-nya; jika berhasil, address space
+dan register lama diganti, fd dengan `FD_CLOEXEC` ditutup, dan pengaturan
+sinyal kembali ke bawaan kecuali yang diabaikan.
 
 Proses yang selesai menjadi zombie sampai induknya memanggil `wait4`, yang
 mengembalikan status dengan encoding Linux (`WIFEXITED`, `WIFSIGNALED`).
@@ -191,6 +193,39 @@ foreground process group. Program mengaturnya dengan `ioctl` termios
 bisa menjalankan perintah di process group sendiri dan `^C` hanya
 menghentikan perintah itu.
 
+## Sistem file
+
+Untuk v0.3 sistem filenya sengaja minimal: pohon hanya-baca di memori yang
+dibangun sekali saat boot dari arsip initramfs (crate `vfs`). Node-nya
+berupa direktori, file biasa (isinya menunjuk langsung ke data arsip, tanpa
+salinan), symlink, dan perangkat karakter. VFS sungguhan dengan inode,
+dentry, mount, dan tmpfs menyusul di v0.4.
+
+Resolusi path mengikuti Unix: `.` dan `..`, symlink di tengah path selalu
+diikuti (target relatif dihitung dari direktori symlink itu), paling banyak
+40 symlink (`ELOOP`), garis miring di akhir memaksa direktori (`ENOTDIR`),
+serta batas `PATH_MAX` dan `NAME_MAX` (`ENAMETOOLONG`). Hasilnya selalu path
+kanonik, jadi cwd cukup disimpan sebagai string: setelah `chdir /usr/bin`
+(symlink ke `/bin`), `getcwd` mengembalikan `/bin`.
+
+Setiap proses punya tabel fd. Slotnya menunjuk *open file description*
+bersama (`Arc<File>`) yang memegang offset dan flag status, jadi offset
+dibagi oleh `dup` dan `fork`, seperti di Linux; `FD_CLOEXEC` milik slotnya
+sendiri. Proses dari kernel mendapat `/dev/console` di fd 0–2.
+
+Perangkat karakter dipetakan ke driver menurut nomor major/minor Linux:
+
+| Node | Nomor | Driver |
+|---|---|---|
+| `/dev/console` | 5,1 | terminal serial |
+| `/dev/tty` | 5,0 | terminal serial (belum per proses) |
+| `/dev/null` | 1,3 | membuang tulisan, `read` mengembalikan 0 |
+| `/dev/zero` | 1,5 | `read` mengisi nol |
+
+Karena semua proses berjalan sebagai root, hanya sifat sistem file yang
+diperiksa: membuat atau membuka file untuk ditulis menghasilkan `EROFS`, dan
+`execve` serta `access(X_OK)` butuh salah satu bit eksekusi.
+
 ## Syscall
 
 ABI syscall Linux x86_64: nomor di RAX, argumen di RDI, RSI, RDX, R10, R8,
@@ -199,19 +234,29 @@ mengembalikan `ENOSYS`.
 
 | Kelompok | Syscall |
 |---|---|
-| I/O terminal (fd 0–2) | `read`, `write`, `writev`, `poll`, `ioctl` (`TCGETS`, `TCSETS*`, `TIOCGWINSZ`, `TIOCGPGRP`, `TIOCSPGRP`, `TIOCSCTTY`, `FIONREAD`), `fcntl` |
+| I/O | `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64`, `lseek`, `close`, `dup`, `dup2`, `dup3`, `fcntl` (`F_DUPFD*`, `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL`), `poll`, `ppoll`, `ioctl` terminal (`TCGETS`, `TCSETS*`, `TIOCGWINSZ`, `TIOCGPGRP`, `TIOCSPGRP`, `TIOCSCTTY`, `FIONREAD`) |
+| Sistem file | `open`, `openat`, `stat`, `fstat`, `lstat`, `newfstatat`, `getdents64`, `getcwd`, `chdir`, `fchdir`, `readlink`, `readlinkat`, `access`, `faccessat`, `faccessat2`, `umask` |
 | Memori | `brk`, `mmap` (anonim), `munmap`, `mprotect`, `madvise` |
-| Sinyal | `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`: pengaturan disimpan; `kill` dengan aksi bawaan dan `SIG_IGN` |
+| Sinyal | `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`: pengaturan disimpan; `kill`, `tkill`, `tgkill` dengan aksi bawaan dan `SIG_IGN` |
 | Proses | `fork`, `vfork` (dijalankan sebagai `fork`), `clone` (hanya bentuk `fork`), `execve`, `wait4`, `exit`, `exit_group`, `getpid`, `getppid`, `setpgid`, `getpgid`, `getpgrp`, `setsid`, `getsid` |
 | Thread | `arch_prctl` (FS/GS untuk TLS), `set_tid_address`, `gettid`, `getuid` dan kawan-kawan, `sched_yield` |
-| Lain-lain | `clock_gettime`, `getrandom` |
+| Waktu | `clock_gettime`, `nanosleep`, `clock_nanosleep` (relatif dan `TIMER_ABSTIME`) |
+| Lain-lain | `uname`, `getrandom` |
 
 Daftar ini dipilih dari jalur startup musl dan std Rust. musl menyiapkan TLS
 dengan `arch_prctl` dan `set_tid_address`; std Rust memeriksa fd standar
 dengan `poll`, memasang handler SIGPIPE dan SIGSEGV dengan `rt_sigaction`, dan
 menyiapkan stack alternatif dengan `mmap`, `mprotect`, dan `sigaltstack`.
 Sebagian jalur itu berakhir dengan `abort()` jika syscall gagal, jadi
-"`ENOSYS` lalu lanjut" tidak cukup.
+"`ENOSYS` lalu lanjut" tidak cukup. Kelompok sistem file dan waktu dipilih
+dari kebutuhan busybox: `ls` dan `stat` (keluarga `stat`, `getdents64`),
+`ash` (`dup2` dan `fcntl` untuk fd terminal, `ppoll` saat menunggu input,
+`tkill` saat meneruskan `^C` ke dirinya), dan `sleep`.
+
+`uname` melaporkan `sysname` "Krypton" dan versi kernel sebagai `release`,
+bukan menyamar sebagai Linux. musl dan busybox tidak memeriksa nilai itu;
+jika kelak ada program yang menuntut versi Linux tertentu, keputusan ini
+ditinjau ulang.
 
 ## Program dan initramfs
 
@@ -223,9 +268,16 @@ Ada dua workspace program user:
   musl) yang dibangun tanpa modifikasi apa pun untuk Krypton. Target musl
   Rust menghasilkan static-pie.
 
-`cargo xtask` membangun keduanya, mengemasnya menjadi initramfs cpio newc
-(crate `cpio`), lalu memasang arsip itu sebagai modul Limine. Kernel memuat
-ELF statis dari initramfs dengan crate `elf`. Executable static-pie dimuat di
+Selain itu, busybox 1.38 dibangun dari source: `xtask` mengunduh tarball
+yang hash SHA-256-nya dipin, menerapkan konfigurasi di
+`userland/busybox/config` di atas `allnoconfig` (lalu memeriksa setiap
+opsinya benar-benar aktif), dan mengompilasinya statis dengan `musl-gcc`.
+
+`cargo xtask` mengemas semuanya menjadi initramfs cpio newc (crate `cpio`):
+`/bin` berisi program, `busybox`, dan symlink applet (`/bin/sh`, `/bin/ls`,
+dan seterusnya, ke `busybox`); `/usr/bin` adalah symlink ke `../bin`; dan
+`/dev` berisi node perangkat karakter. Arsip itu dipasang sebagai modul
+Limine. Kernel memuat ELF statis dari sistem file dengan crate `elf`. Executable static-pie dimuat di
 `0x5555_5540_0000` dan memperbaiki relokasinya sendiri saat mulai, jadi
 kernel tidak perlu memproses relokasi.
 
@@ -234,16 +286,25 @@ Stack awal mengikuti ABI System V: `argc`, `argv`, `envp`, lalu auxv berisi
 `AT_UID`/`AT_GID`, `AT_SECURE`, `AT_HWCAP`, `AT_CLKTCK`, `AT_RANDOM` (16 byte
 acak), `AT_EXECFN`, dan `AT_PLATFORM`.
 
-Proses pertama (pid 1) adalah `minish`, shell mini berbasis Rust std dan
-musl. Ia menjalankan program di `/bin` dengan `fork`, `execve`, dan `wait4`
-lewat fungsi musl; `std::process::Command` belum bisa dipakai karena musl
-menjalankannya lewat `posix_spawn`, yang membutuhkan `clone(CLONE_VM |
-CLONE_VFORK)`.
+Proses pertama (pid 1) dipilih seperti di Linux: kernel mencoba `/init`,
+`/sbin/init`, `/etc/init`, `/bin/init`, lalu `/bin/sh`, dan memakai yang
+pertama ada. Dengan initramfs bawaan, yang terpilih adalah `sh` dari busybox
+(`ash`, dengan penyuntingan baris dan job control).
+
+`minish`, shell mini berbasis Rust std dan musl dari tahap sebelumnya, tetap
+ada di `/bin` dan dipakai tes. Ia menjalankan program dengan `fork`,
+`execve`, dan `wait4` lewat fungsi musl; `std::process::Command` belum bisa
+dipakai karena musl menjalankannya lewat `posix_spawn`, yang membutuhkan
+`clone(CLONE_VM | CLONE_VFORK)`.
 
 ## Belum ada
 
-- file dan VFS: fd selain 0–2, `open`, `stat`, `getdents64`, pemetaan file
-  (`mmap` dengan fd), dan `execve` dari path selain initramfs (v0.4);
+- sistem file yang bisa ditulis: membuat file atau direktori, redirect ke
+  file, tmpfs, dan mount (v0.4);
+- pipe, jadi pipeline shell (`ls | wc`) belum jalan; `ash` melaporkan
+  "can't create pipe" (v0.4);
+- pemetaan file (`mmap` dengan fd), procfs, dan `/dev/urandom` (v0.4);
+- uid/gid dan pemeriksaan izin baca/tulis; semua proses adalah root;
 - input keyboard PS/2 atau USB; untuk sekarang konsol hanya serial;
 - thread (`clone` dengan `CLONE_VM`) dan `posix_spawn` (v0.6);
 - handler sinyal buatan program, SIGTTIN/SIGTTOU, dan stop/continue (v0.6).
