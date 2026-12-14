@@ -14,7 +14,7 @@ sebuah *future*.
 > dikalibrasi terhadap HPET, dan menampilkan log di layar lewat konsol
 > framebuffer. Sejak v0.2, pekerjaan kernel berjalan sebagai task async di
 > executor `kasync` (lihat [model async](docs/design/async-model.md)), dan
-> CPU tidur dengan `hlt` saat tidak ada yang siap. Menuju v0.3, kernel sudah
+> CPU tidur dengan `hlt` saat tidak ada yang siap. Sejak v0.3, kernel
 > menjalankan binary Linux biasa (Rust std yang di-link statis dengan musl,
 > tanpa modifikasi) dari initramfs di user mode, lengkap dengan `fork`
 > copy-on-write, `execve`, `wait4`, terminal serial, dan sistem file

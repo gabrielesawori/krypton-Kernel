@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acpi"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "aho-corasick"
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "arch"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ktest",
  "mm",
@@ -31,15 +31,15 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "console"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "cpio"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "elf"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "generator"
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "kasync"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "log",
  "loom",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "krypton"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "acpi",
  "arch",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "ktest"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "lazy_static"
@@ -130,7 +130,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mm"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "nu-ansi-term"
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "tty"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "unicode-ident"
@@ -296,7 +296,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vfs"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "windows-core"
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpio",
 ]
