@@ -5,35 +5,62 @@
 //! trap yang membuatnya kembali (syscall, page fault, interrupt) dengan
 //! `.await` jika perlu menunggu (ROADMAP §4.1). Tidak ada stack kernel per
 //! thread dan tidak ada context switch kernel.
+//!
+//! Proses membentuk pohon: `fork` membuat anak, `wait4` mengambil status
+//! anak yang sudah selesai (zombie). Anak yang ditinggal induknya
+//! dipindahkan ke init (pid 1), seperti di Linux.
 
 mod address_space;
 mod loader;
 mod syscall;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use arch::x86_64::trap::PageFaultError;
 use arch::x86_64::user::{Trap, UserContext};
+use kasync::sync::{Event, WaitQueue};
 use kasync::{JoinHandle, yield_now};
 
-use self::address_space::AddressSpace;
+use self::address_space::{Access, AddressSpace};
 pub use self::loader::LoadError;
 use self::syscall::Flow;
 use crate::sync::{Once, SpinLock};
-use crate::{tasks, time};
+use crate::{tasks, time, tty};
 
+pub const SIGINT: u32 = 2;
+pub const SIGQUIT: u32 = 3;
+pub const SIGILL: u32 = 4;
+pub const SIGTRAP: u32 = 5;
+pub const SIGFPE: u32 = 8;
+pub const SIGKILL: u32 = 9;
+pub const SIGSEGV: u32 = 11;
+pub const SIGTSTP: u32 = 20;
+const SIG_DFL: u64 = 0;
+const SIG_IGN: u64 = 1;
+
+const VECTOR_DIVIDE_ERROR: u8 = 0;
+const VECTOR_DEBUG: u8 = 1;
+const VECTOR_BREAKPOINT: u8 = 3;
 const VECTOR_INVALID_OPCODE: u8 = 6;
-const VECTOR_GENERAL_PROTECTION: u8 = 13;
+const VECTOR_X87: u8 = 16;
+const VECTOR_SIMD: u8 = 19;
 /// Batas output yang disimpan per proses untuk diperiksa tes.
 const CAPTURE_LIMIT: usize = 4096;
+/// Page fault di alamat yang sama berturut-turut sebanyak ini, tanpa syscall
+/// di antaranya, berarti penyelesaiannya tidak berhasil; proses dihentikan
+/// supaya tidak berputar.
+const REPEATED_FAULT_LIMIT: u32 = 3;
 
 static INITRAMFS: Once<&'static [u8]> = Once::new();
 static NEXT_PID: AtomicU32 = AtomicU32::new(1);
+/// Semua proses yang masih ada (berjalan atau zombie), menurut pid.
+static PROCESSES: SpinLock<BTreeMap<u32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
 
 /// Mencatat arsip initramfs dari bootloader.
 pub fn init(initramfs: Option<&'static [u8]>) {
@@ -46,7 +73,17 @@ pub fn init(initramfs: Option<&'static [u8]>) {
     }
 }
 
-/// Alasan proses dihentikan kernel.
+/// Isi file `path` di initramfs.
+fn find_program(path: &str) -> Option<&'static [u8]> {
+    let archive = INITRAMFS.get()?;
+    cpio::find(archive, path)
+        .ok()
+        .flatten()
+        .filter(|e| e.is_file())
+        .map(|e| e.data)
+}
+
+/// Alasan proses dihentikan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KillReason {
     /// Akses memori yang tidak sah (SIGSEGV).
@@ -59,14 +96,39 @@ pub enum KillReason {
     /// Pelanggaran proteksi, misalnya instruksi istimewa (SIGSEGV).
     GeneralProtection,
     Exception(u8),
-    /// Dihentikan atas permintaan kernel ([`Process::kill`]).
-    Requested,
+    /// Sinyal dengan aksi bawaan "hentikan", misalnya `^C` atau `kill`.
+    Signal(u32),
+}
+
+impl KillReason {
+    /// Nomor sinyal yang dilaporkan `wait4`.
+    pub fn signal(self) -> u32 {
+        match self {
+            Self::Segfault { .. } | Self::GeneralProtection => SIGSEGV,
+            Self::IllegalInstruction => SIGILL,
+            Self::Exception(VECTOR_DIVIDE_ERROR | VECTOR_X87 | VECTOR_SIMD) => SIGFPE,
+            Self::Exception(VECTOR_DEBUG | VECTOR_BREAKPOINT) => SIGTRAP,
+            Self::Exception(_) => SIGSEGV,
+            Self::Signal(signal) => signal,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitStatus {
     Exited(i32),
     Killed(KillReason),
+}
+
+impl ExitStatus {
+    /// Status dalam format `wait4`: kode exit di bit 8–15, atau nomor sinyal
+    /// di bit 0–6.
+    pub fn wait_status(self) -> u32 {
+        match self {
+            Self::Exited(code) => (code as u32 & 0xff) << 8,
+            Self::Killed(reason) => reason.signal() & 0x7f,
+        }
+    }
 }
 
 impl fmt::Display for ExitStatus {
@@ -83,7 +145,7 @@ impl fmt::Display for ExitStatus {
                 f.write_str("killed: general protection fault")
             }
             Self::Killed(KillReason::Exception(vector)) => write!(f, "killed: exception {vector}"),
-            Self::Killed(KillReason::Requested) => f.write_str("killed by the kernel"),
+            Self::Killed(KillReason::Signal(signal)) => write!(f, "killed by signal {signal}"),
         }
     }
 }
@@ -127,9 +189,9 @@ pub struct AltStack {
 /// `SS_DISABLE`: tidak ada stack alternatif.
 pub const SS_DISABLE: u32 = 2;
 
-/// Pengaturan sinyal proses. Pengiriman sinyal belum ada (v0.6), tetapi
-/// pengaturannya sudah disimpan supaya program yang memasang handler
-/// (misalnya std Rust) mendapat jawaban yang konsisten.
+/// Pengaturan sinyal proses. Handler buatan program belum dijalankan (v0.6),
+/// tetapi aksi bawaan (`SIG_DFL`, `SIG_IGN`) sudah dihormati.
+#[derive(Clone)]
 pub struct SignalState {
     /// Indeks 0 untuk sinyal 1.
     pub actions: [SigAction; 64],
@@ -137,65 +199,159 @@ pub struct SignalState {
     pub alt_stack: AltStack,
 }
 
+impl SignalState {
+    fn new() -> Self {
+        Self {
+            actions: [SigAction::default(); 64],
+            mask: 0,
+            alt_stack: AltStack {
+                base: 0,
+                flags: SS_DISABLE,
+                size: 0,
+            },
+        }
+    }
+
+    /// Setelah `execve`: handler buatan program kembali ke aksi bawaan,
+    /// sinyal yang diabaikan tetap diabaikan.
+    fn reset_for_exec(&mut self) {
+        for action in &mut self.actions {
+            if action.handler != SIG_IGN {
+                *action = SigAction::default();
+            }
+        }
+        self.alt_stack = AltStack {
+            base: 0,
+            flags: SS_DISABLE,
+            size: 0,
+        };
+    }
+}
+
 pub struct Process {
     pub pid: u32,
-    pub name: String,
-    kill_requested: AtomicBool,
+    name: SpinLock<String>,
+    parent: SpinLock<Weak<Process>>,
+    /// Anak yang belum diambil `wait4`, termasuk yang sudah selesai.
+    children: SpinLock<Vec<Arc<Process>>>,
+    exit_status: SpinLock<Option<ExitStatus>>,
+    /// Diberi tahu setiap kali salah satu anak selesai.
+    child_exited: WaitQueue,
+    /// Sinyal yang menghentikan proses, jika ada.
+    kill_signal: SpinLock<Option<u32>>,
+    /// Menyala saat proses diminta berhenti; membatalkan penantian.
+    killed: Event,
+    pgid: AtomicU32,
+    sid: AtomicU32,
     pub signals: SpinLock<SignalState>,
-    /// Baris output yang belum lengkap, menunggu `\n`.
-    line: SpinLock<Vec<u8>>,
-    /// Awal output proses, untuk diperiksa tes.
-    captured: SpinLock<Vec<u8>>,
+    /// Awal output proses dan keturunannya (anak hasil `fork` mewarisi
+    /// stdout yang sama), untuk diperiksa tes.
+    captured: Arc<SpinLock<Vec<u8>>>,
 }
 
 impl Process {
-    fn is_killed(&self) -> bool {
-        self.kill_requested.load(Ordering::Relaxed)
+    fn new(name: &str, parent: Option<&Arc<Process>>) -> Arc<Self> {
+        let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+        let (pgid, sid, signals, captured) = match parent {
+            Some(parent) => (
+                parent.pgid.load(Ordering::Relaxed),
+                parent.sid.load(Ordering::Relaxed),
+                parent.signals.lock().clone(),
+                parent.captured.clone(),
+            ),
+            // Proses dari kernel memulai session dan process group sendiri.
+            None => (
+                pid,
+                pid,
+                SignalState::new(),
+                Arc::new(SpinLock::new(Vec::new())),
+            ),
+        };
+        let process = Arc::new(Self {
+            pid,
+            name: SpinLock::new(String::from(name)),
+            parent: SpinLock::new(parent.map_or_else(Weak::new, Arc::downgrade)),
+            children: SpinLock::new(Vec::new()),
+            exit_status: SpinLock::new(None),
+            child_exited: WaitQueue::new(),
+            kill_signal: SpinLock::new(None),
+            killed: Event::new(),
+            pgid: AtomicU32::new(pgid),
+            sid: AtomicU32::new(sid),
+            signals: SpinLock::new(signals),
+            captured,
+        });
+        PROCESSES.lock().insert(pid, Arc::downgrade(&process));
+        process
     }
 
-    /// Meminta proses berhenti. Proses berhenti pada trap berikutnya, paling
-    /// lambat pada detak timer berikutnya.
-    #[cfg_attr(
-        not(feature = "ktest"),
-        expect(dead_code, reason = "first user outside tests is signal delivery")
-    )]
+    pub fn name(&self) -> String {
+        self.name.lock().clone()
+    }
+
+    fn parent(&self) -> Option<Arc<Process>> {
+        self.parent.lock().upgrade()
+    }
+
+    pub fn ppid(&self) -> u32 {
+        self.parent().map_or(0, |parent| parent.pid)
+    }
+
+    pub fn pgid(&self) -> u32 {
+        self.pgid.load(Ordering::Relaxed)
+    }
+
+    pub fn sid(&self) -> u32 {
+        self.sid.load(Ordering::Relaxed)
+    }
+
+    /// Menghentikan proses (SIGKILL). Proses berhenti pada trap berikutnya,
+    /// paling lambat pada detak timer berikutnya, dan penantiannya
+    /// dibatalkan.
+    #[cfg_attr(not(feature = "ktest"), expect(dead_code, reason = "used by tests"))]
     pub fn kill(&self) {
-        self.kill_requested.store(true, Ordering::Relaxed);
+        self.terminate(SIGKILL);
     }
 
-    /// Output stdout/stderr proses: dicetak ke log per baris.
+    fn terminate(&self, signal: u32) {
+        self.kill_signal.lock().get_or_insert(signal);
+        self.killed.set();
+    }
+
+    fn killed_by(&self) -> Option<u32> {
+        *self.kill_signal.lock()
+    }
+
+    /// Mengirim `signal` dengan aksi bawaannya. Handler buatan program belum
+    /// bisa dijalankan, jadi sinyal itu diabaikan untuk sekarang.
+    fn send_signal(&self, signal: u32) {
+        if signal == SIGKILL {
+            self.terminate(signal);
+            return;
+        }
+        let Some(index) = (signal as usize).checked_sub(1).filter(|&i| i < 64) else {
+            return;
+        };
+        let handler = self.signals.lock().actions[index].handler;
+        match handler {
+            SIG_IGN => {}
+            SIG_DFL if default_terminates(signal) => self.terminate(signal),
+            SIG_DFL => {}
+            _ => log::debug!(
+                "pid {}: handler for signal {signal} not delivered (not supported yet)",
+                self.pid
+            ),
+        }
+    }
+
+    /// Output stdout/stderr proses: ke konsol lewat TTY.
     fn write_output(&self, bytes: &[u8]) {
         {
             let mut captured = self.captured.lock();
             let room = CAPTURE_LIMIT.saturating_sub(captured.len());
             captured.extend_from_slice(&bytes[..bytes.len().min(room)]);
         }
-        let mut line = self.line.lock();
-        for &byte in bytes {
-            if byte == b'\n' {
-                self.log_line(&line);
-                line.clear();
-            } else {
-                line.push(byte);
-            }
-        }
-    }
-
-    fn flush_output(&self) {
-        let mut line = self.line.lock();
-        if !line.is_empty() {
-            self.log_line(&line);
-            line.clear();
-        }
-    }
-
-    fn log_line(&self, line: &[u8]) {
-        log::info!(
-            "[{} {}] {}",
-            self.pid,
-            self.name,
-            core::str::from_utf8(line).unwrap_or("<non-UTF-8 output>")
-        );
+        tty::write(bytes);
     }
 
     /// Awal output proses (paling banyak 4 KiB).
@@ -203,6 +359,33 @@ impl Process {
     pub fn output(&self) -> Vec<u8> {
         self.captured.lock().clone()
     }
+}
+
+/// Aksi bawaan sinyal: hentikan proses, atau abaikan (misalnya SIGCHLD).
+/// Sinyal "stop" (SIGTSTP dan kawan-kawan) belum didukung dan diabaikan.
+fn default_terminates(signal: u32) -> bool {
+    const IGNORED_OR_STOP: [u32; 7] = [17, 18, 19, 20, 21, 22, 28];
+    !IGNORED_OR_STOP.contains(&signal)
+}
+
+/// Mengirim `signal` ke semua proses di process group `pgid`.
+pub fn signal_group(pgid: u32, signal: u32) {
+    for process in processes_where(|p| p.pgid() == pgid) {
+        process.send_signal(signal);
+    }
+}
+
+fn processes_where(predicate: impl Fn(&Process) -> bool) -> Vec<Arc<Process>> {
+    PROCESSES
+        .lock()
+        .values()
+        .filter_map(Weak::upgrade)
+        .filter(|p| p.exit_status.lock().is_none() && predicate(p))
+        .collect()
+}
+
+fn find_process(pid: u32) -> Option<Arc<Process>> {
+    PROCESSES.lock().get(&pid).and_then(Weak::upgrade)
 }
 
 /// Proses yang baru dijalankan.
@@ -221,41 +404,38 @@ pub fn spawn(path: &str) -> Result<Child, SpawnError> {
     spawn_with(path, &[path], DEFAULT_ENV)
 }
 
-/// Seperti [`spawn`], dengan `argv` dan `envp` sendiri.
+/// Seperti [`spawn`], dengan `argv` dan `envp` sendiri. Proses baru memulai
+/// session sendiri dan menjadi process group di depan konsol.
 pub fn spawn_with(path: &str, argv: &[&str], envp: &[&str]) -> Result<Child, SpawnError> {
-    let archive = INITRAMFS.get().ok_or(SpawnError::NoInitramfs)?;
-    let image = cpio::find(archive, path)
-        .ok()
-        .flatten()
-        .filter(|e| e.is_file())
-        .ok_or(SpawnError::NotFound)?
-        .data;
-
+    if INITRAMFS.get().is_none() {
+        return Err(SpawnError::NoInitramfs);
+    }
+    let image = find_program(path).ok_or(SpawnError::NotFound)?;
     let mut space = AddressSpace::new().map_err(|_| SpawnError::OutOfMemory)?;
     let ctx = loader::load(&mut space, image, argv, envp).map_err(SpawnError::Load)?;
-    let process = Arc::new(Process {
-        pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
-        name: String::from(path.rsplit('/').next().unwrap_or(path)),
-        kill_requested: AtomicBool::new(false),
-        signals: SpinLock::new(SignalState {
-            actions: [SigAction::default(); 64],
-            mask: 0,
-            alt_stack: AltStack {
-                base: 0,
-                flags: SS_DISABLE,
-                size: 0,
-            },
-        }),
-        line: SpinLock::new(Vec::new()),
-        captured: SpinLock::new(Vec::new()),
-    });
+    let process = Process::new(path.rsplit('/').next().unwrap_or(path), None);
+    tty::set_foreground_group(process.pgid());
     log::debug!(
         "process {} ({}) started from {path}",
         process.pid,
-        process.name
+        process.name()
     );
     let exit = tasks::spawn(run_user_thread(process.clone(), space, Box::new(ctx)));
     Ok(Child { process, exit })
+}
+
+/// Membuat proses anak dari `parent` (`fork`): address space copy-on-write
+/// dan register yang sama, kecuali RAX = 0.
+fn fork(parent: &Arc<Process>, space: &mut AddressSpace, ctx: &UserContext) -> Option<u32> {
+    let child_space = space.fork().ok()?;
+    let child = Process::new(&parent.name(), Some(parent));
+    let mut child_ctx = Box::new(ctx.clone());
+    child_ctx.set_syscall_result(0);
+    parent.children.lock().push(child.clone());
+    let pid = child.pid;
+    // Hasilnya diambil lewat `wait4`, bukan lewat handle task ini.
+    drop(tasks::spawn(run_user_thread(child, child_space, child_ctx)));
+    Some(pid)
 }
 
 /// Satu thread user: loop "masuk user mode, tangani trap".
@@ -265,14 +445,19 @@ async fn run_user_thread(
     mut ctx: Box<UserContext>,
 ) -> ExitStatus {
     let mut slice_start = time::ticks();
+    let mut last_fault = (0, 0);
     let status = loop {
-        if process.is_killed() {
-            break ExitStatus::Killed(KillReason::Requested);
+        if let Some(signal) = process.killed_by() {
+            break ExitStatus::Killed(KillReason::Signal(signal));
         }
         space.activate();
         let mut resched = false;
         match ctx.enter_user() {
             Trap::Syscall => {
+                // Program maju sampai syscall: fault berikutnya di alamat yang
+                // sama (misalnya stack yang kembali copy-on-write setelah
+                // `fork`) bukan pengulangan.
+                last_fault = (0, 0);
                 if let Flow::Exit(code) = syscall::dispatch(&process, &mut space, &mut ctx).await {
                     break ExitStatus::Exited(code);
                 }
@@ -281,12 +466,28 @@ async fn run_user_thread(
             // lain (bottom-half): beri mereka giliran.
             Trap::Interrupt(_) => resched = true,
             Trap::PageFault { address, error } => {
-                break ExitStatus::Killed(KillReason::Segfault { address, error });
+                let access = if error.instruction_fetch() {
+                    Access::Execute
+                } else if error.write() {
+                    Access::Write
+                } else {
+                    Access::Read
+                };
+                last_fault = if last_fault.0 == address {
+                    (address, last_fault.1 + 1)
+                } else {
+                    (address, 1)
+                };
+                if last_fault.1 > REPEATED_FAULT_LIMIT
+                    || space.resolve_fault(address, access).is_err()
+                {
+                    break ExitStatus::Killed(KillReason::Segfault { address, error });
+                }
             }
             Trap::Exception { vector, .. } => {
                 break ExitStatus::Killed(match vector {
                     VECTOR_INVALID_OPCODE => KillReason::IllegalInstruction,
-                    VECTOR_GENERAL_PROTECTION => KillReason::GeneralProtection,
+                    13 => KillReason::GeneralProtection,
                     vector => KillReason::Exception(vector),
                 });
             }
@@ -301,9 +502,51 @@ async fn run_user_thread(
             slice_start = time::ticks();
         }
     };
-    process.flush_output();
-    log::info!("process {} ({}) {status}", process.pid, process.name);
+    // Memori dibebaskan sebelum induk diberi tahu, jadi `wait4` yang kembali
+    // berarti memori anak sudah kembali.
+    drop(space);
+    log::debug!("process {} ({}) {status}", process.pid, process.name());
+    exit(&process, status);
     status
+}
+
+/// Mencatat status akhir, memindahkan anak-anak ke init, dan memberi tahu
+/// induk.
+fn exit(process: &Arc<Process>, status: ExitStatus) {
+    *process.exit_status.lock() = Some(status);
+    process.killed.set();
+
+    let orphans = core::mem::take(&mut *process.children.lock());
+    let init = find_process(1).filter(|init| !Arc::ptr_eq(init, process));
+    for orphan in orphans {
+        match &init {
+            Some(init) => {
+                *orphan.parent.lock() = Arc::downgrade(init);
+                let exited = orphan.exit_status.lock().is_some();
+                init.children.lock().push(orphan);
+                if exited {
+                    init.child_exited.notify_all();
+                }
+            }
+            // Tanpa init, tidak ada yang mengambil statusnya.
+            None => {
+                *orphan.parent.lock() = Weak::new();
+                if orphan.exit_status.lock().is_some() {
+                    PROCESSES.lock().remove(&orphan.pid);
+                }
+            }
+        }
+    }
+
+    match process.parent() {
+        Some(parent) => {
+            parent.child_exited.notify_all();
+        }
+        // Proses dari kernel: statusnya lewat `JoinHandle`, tidak ada zombie.
+        None => {
+            PROCESSES.lock().remove(&process.pid);
+        }
+    }
 }
 
 #[cfg(feature = "ktest")]

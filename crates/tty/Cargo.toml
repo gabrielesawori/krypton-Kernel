@@ -1,0 +1,11 @@
+[package]
+name = "tty"
+description = "Krypton terminal line discipline and termios"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true

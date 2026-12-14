@@ -74,6 +74,7 @@ dependencies = [
  "ktest",
  "log",
  "mm",
+ "tty",
 ]
 
 [[package]]
@@ -275,6 +276,10 @@ dependencies = [
  "tracing-core",
  "tracing-log",
 ]
+
+[[package]]
+name = "tty"
+version = "0.2.0"
 
 [[package]]
 name = "unicode-ident"

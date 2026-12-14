@@ -1,0 +1,8 @@
+[package]
+name = "minish"
+description = "Minimal Krypton shell: builtins plus fork, execve, and wait4 with simple job control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false

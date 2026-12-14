@@ -6,10 +6,13 @@
 mod info;
 mod io;
 mod memory;
+mod process;
 mod signal;
 
 use arch::x86_64::user::UserContext;
 use kasync::yield_now;
+
+use alloc::sync::Arc;
 
 use super::Process;
 use super::address_space::AddressSpace;
@@ -28,13 +31,24 @@ const SYS_WRITEV: u64 = 20;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_MADVISE: u64 = 28;
 const SYS_GETPID: u64 = 39;
+const SYS_CLONE: u64 = 56;
+const SYS_FORK: u64 = 57;
+const SYS_VFORK: u64 = 58;
+const SYS_EXECVE: u64 = 59;
 const SYS_EXIT: u64 = 60;
+const SYS_WAIT4: u64 = 61;
+const SYS_KILL: u64 = 62;
 const SYS_FCNTL: u64 = 72;
 const SYS_GETUID: u64 = 102;
 const SYS_GETGID: u64 = 104;
 const SYS_GETEUID: u64 = 107;
 const SYS_GETEGID: u64 = 108;
+const SYS_SETPGID: u64 = 109;
 const SYS_GETPPID: u64 = 110;
+const SYS_GETPGRP: u64 = 111;
+const SYS_SETSID: u64 = 112;
+const SYS_GETPGID: u64 = 121;
+const SYS_GETSID: u64 = 124;
 const SYS_SIGALTSTACK: u64 = 131;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
@@ -48,8 +62,13 @@ const SYS_GETRANDOM: u64 = 318;
 #[repr(u64)]
 pub enum Errno {
     Perm = 1,
+    Noent = 2,
+    Srch = 3,
     Intr = 4,
+    Toobig = 7,
+    Noexec = 8,
     Badf = 9,
+    Child = 10,
     Nomem = 12,
     Fault = 14,
     Exist = 17,
@@ -66,15 +85,19 @@ pub enum Flow {
     Exit(i32),
 }
 
-pub async fn dispatch(process: &Process, space: &mut AddressSpace, ctx: &mut UserContext) -> Flow {
+pub async fn dispatch(
+    process: &Arc<Process>,
+    space: &mut AddressSpace,
+    ctx: &mut UserContext,
+) -> Flow {
     let (number, args) = ctx.syscall_args();
     let [a0, a1, a2, a3, ..] = args;
     let result = match number {
-        SYS_READ => io::read(a0, a2),
+        SYS_READ => io::read(process, space, a0, a1, a2).await,
         SYS_WRITE => io::write(process, space, a0, a1, a2),
         SYS_WRITEV => io::writev(process, space, a0, a1, a2),
         SYS_POLL => io::poll(process, space, a0, a1, a2).await,
-        SYS_IOCTL => io::ioctl(space, a0, a1, a2),
+        SYS_IOCTL => io::ioctl(process, space, a0, a1, a2),
         SYS_FCNTL => io::fcntl(a0, a1),
 
         SYS_BRK => Ok(space.set_brk(a0)),
@@ -87,9 +110,21 @@ pub async fn dispatch(process: &Process, space: &mut AddressSpace, ctx: &mut Use
         SYS_RT_SIGPROCMASK => signal::rt_sigprocmask(process, space, a0, a1, a2, a3),
         SYS_SIGALTSTACK => signal::sigaltstack(process, space, a0, a1),
 
+        SYS_FORK | SYS_VFORK => process::fork(process, space, ctx),
+        SYS_CLONE => process::clone(process, space, ctx, a0),
+        SYS_EXECVE => process::execve(process, space, ctx, a0, a1, a2),
+        SYS_WAIT4 => process::wait4(process, space, a0, a1, a2).await,
+        SYS_KILL => process::kill(process, a0, a1),
+        SYS_SETPGID => process::setpgid(process, a0, a1),
+        SYS_GETPGID => process::getpgid(process, a0),
+        SYS_GETPGRP => Ok(u64::from(process.pgid())),
+        SYS_SETSID => process::setsid(process),
+        SYS_GETSID => process::getsid(process, a0),
+
         SYS_ARCH_PRCTL => info::arch_prctl(space, ctx, a0, a1),
         SYS_SET_TID_ADDRESS | SYS_GETPID | SYS_GETTID => Ok(u64::from(process.pid)),
-        SYS_GETPPID | SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => Ok(0),
+        SYS_GETPPID => Ok(u64::from(process.ppid())),
+        SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => Ok(0),
         SYS_CLOCK_GETTIME => info::clock_gettime(space, a0, a1),
         SYS_GETRANDOM => info::getrandom(space, a0, a1),
         SYS_SCHED_YIELD => {
@@ -112,7 +147,7 @@ pub async fn dispatch(process: &Process, space: &mut AddressSpace, ctx: &mut Use
 }
 
 /// Membaca nilai `T` (struct `repr(C)` dari ABI Linux) dari memori user.
-fn read_user<const N: usize>(space: &AddressSpace, addr: u64) -> Result<[u8; N], Errno> {
+fn read_user<const N: usize>(space: &mut AddressSpace, addr: u64) -> Result<[u8; N], Errno> {
     let mut bytes = [0; N];
     space
         .copy_from_user(addr, &mut bytes)
@@ -120,7 +155,7 @@ fn read_user<const N: usize>(space: &AddressSpace, addr: u64) -> Result<[u8; N],
     Ok(bytes)
 }
 
-fn write_user(space: &AddressSpace, addr: u64, bytes: &[u8]) -> Result<(), Errno> {
+fn write_user(space: &mut AddressSpace, addr: u64, bytes: &[u8]) -> Result<(), Errno> {
     space.copy_to_user(addr, bytes).map_err(|_| Errno::Fault)
 }
 

@@ -20,7 +20,7 @@ const MINSIGSTKSZ: u64 = 2048;
 
 pub fn rt_sigaction(
     process: &Process,
-    space: &AddressSpace,
+    space: &mut AddressSpace,
     signal: u64,
     action: u64,
     old_action: u64,
@@ -63,7 +63,7 @@ pub fn rt_sigaction(
 
 pub fn rt_sigprocmask(
     process: &Process,
-    space: &AddressSpace,
+    space: &mut AddressSpace,
     how: u64,
     set: u64,
     old_set: u64,
@@ -96,7 +96,7 @@ pub fn rt_sigprocmask(
 /// `sigaltstack(ss, old_ss)` dengan `stack_t { ss_sp, ss_flags, ss_size }`.
 pub fn sigaltstack(
     process: &Process,
-    space: &AddressSpace,
+    space: &mut AddressSpace,
     stack: u64,
     old_stack: u64,
 ) -> SysResult {

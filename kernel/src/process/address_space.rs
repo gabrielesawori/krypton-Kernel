@@ -6,19 +6,24 @@
 //! dilakukan di direct map. Dengan begitu:
 //! - akses tetap benar walaupun CR3 sedang memuat address space proses lain
 //!   (task proses lain bisa berjalan di antara dua `.await`);
-//! - pointer yang tidak dipetakan menghasilkan [`Fault`], bukan page fault
-//!   di kernel (cikal bakal `NeedsFault` di ROADMAP §4.4);
+//! - pointer yang tidak sah menghasilkan [`Fault`], bukan page fault di
+//!   kernel;
 //! - SMAP bisa dinyalakan tanpa biaya.
 //!
 //! Wilayah memori yang dipakai proses dicatat sebagai VMA (image, stack,
-//! heap `brk`, dan `mmap` anonim). Untuk sekarang halaman diberi frame saat
-//! wilayahnya dibuat, kecuali halaman `PROT_NONE`. Pengisian saat page fault
-//! (demand paging) menyusul.
+//! heap `brk`, dan `mmap` anonim). Halaman baru diberi frame saat pertama
+//! disentuh (demand paging), baik oleh program (page fault) maupun oleh
+//! kernel (`copy_*_user`, pola `NeedsFault` di ROADMAP §4.4).
+//!
+//! `fork` berbagi semua frame dengan refcount: halaman yang bisa ditulis
+//! dijadikan baca-saja di kedua proses, dan tulisan pertama menyalinnya
+//! (copy-on-write).
 
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use ::mm::{PAGE_SIZE, PageFlags, PhysAddr, VirtAddr, align_up};
-use arch::x86_64::paging::{self, Freed, MapError, Mapper, PageSize};
+use arch::x86_64::paging::{self, Freed, Mapper, PageSize};
 use arch::x86_64::user::USER_END;
 
 use crate::mm::paging::{KernelMemory, kernel_root, new_user_mapper};
@@ -32,6 +37,23 @@ pub struct Fault {
 
 #[derive(Debug)]
 pub struct OutOfMemory;
+
+/// Jenis akses yang memicu page fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    Execute,
+}
+
+/// Page fault yang tidak bisa diselesaikan: program harus dihentikan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultError {
+    /// Alamat di luar wilayah mana pun, atau wilayahnya tidak mengizinkan
+    /// akses itu.
+    BadAccess,
+    OutOfMemory,
+}
 
 /// Izin wilayah memori dari sisi program (`PROT_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,16 +95,26 @@ impl Protection {
         self == Self::NONE
     }
 
-    /// Flag halaman. Di x86 setiap halaman yang bisa diakses user juga bisa
-    /// dibaca. Halaman `PROT_NONE` yang sudah berisi tetap dipetakan, tetapi
-    /// tanpa bit USER, sehingga isinya terjaga dan tidak bisa disentuh user
-    /// maupun `copy_*_user`.
-    fn page_flags(self) -> PageFlags {
+    fn allows(self, access: Access) -> bool {
+        match access {
+            // Di x86 setiap halaman yang bisa diakses user juga bisa dibaca.
+            Access::Read => !self.is_none(),
+            Access::Write => self.write,
+            Access::Execute => self.execute,
+        }
+    }
+
+    /// Flag halaman. Halaman `PROT_NONE` yang sudah berisi tetap dipetakan,
+    /// tetapi tanpa bit USER, sehingga isinya terjaga dan tidak bisa disentuh
+    /// user maupun `copy_*_user`. `shared` (frame dipakai lebih dari satu
+    /// proses) membuang izin tulis supaya tulisan berikutnya memicu
+    /// copy-on-write.
+    fn page_flags(self, shared: bool) -> PageFlags {
         if self.is_none() {
             return PageFlags::READ_ONLY;
         }
         let mut flags = PageFlags::USER;
-        if self.write {
+        if self.write && !shared {
             flags = flags | PageFlags::WRITE;
         }
         if self.execute {
@@ -119,8 +151,21 @@ impl AddressSpace {
         })
     }
 
+    pub fn root(&self) -> PhysAddr {
+        self.mapper.root()
+    }
+
     fn is_active(&self) -> bool {
         paging::active_root() == self.root()
+    }
+
+    /// Memuat page table ini ke CR3 jika belum.
+    pub fn activate(&self) {
+        if !self.is_active() {
+            // SAFETY: separuh atas berbagi dengan page table kernel, jadi kode,
+            // data, dan stack kernel tetap terpetakan.
+            unsafe { paging::activate(self.root()) };
+        }
     }
 
     fn flush(&self, page: u64) {
@@ -128,6 +173,8 @@ impl AddressSpace {
             paging::flush(VirtAddr::new(page));
         }
     }
+
+    // --- Wilayah --------------------------------------------------------
 
     /// Apakah `[start, end)` bebas dari wilayah yang sudah ada.
     pub fn is_free(&self, start: u64, end: u64) -> bool {
@@ -139,38 +186,19 @@ impl AddressSpace {
             .is_none_or(|(_, vma)| vma.end <= start)
     }
 
-    /// Membuat wilayah baru di `[start, end)` (rata halaman, harus bebas)
-    /// berisi nol.
-    pub fn map_region(
-        &mut self,
-        start: u64,
-        end: u64,
-        protection: Protection,
-    ) -> Result<(), MapError> {
-        debug_assert!(self.is_free(start, end));
-        self.vmas.insert(start, Vma { end, protection });
-        if protection.is_none() {
-            return Ok(());
-        }
-        for page in (start..end).step_by(PAGE_SIZE as usize) {
-            self.map_new_page(page, protection)?;
-        }
-        Ok(())
+    fn vma_at(&self, addr: u64) -> Option<&Vma> {
+        self.vmas
+            .range(..=addr)
+            .next_back()
+            .map(|(_, vma)| vma)
+            .filter(|vma| addr < vma.end)
     }
 
-    fn map_new_page(&mut self, page: u64, protection: Protection) -> Result<(), MapError> {
-        let frame = frame::alloc_zeroed(0).ok_or(MapError::OutOfMemory)?;
-        if let Err(error) = self.mapper.map(
-            VirtAddr::new(page),
-            frame,
-            PageSize::Size4K,
-            protection.page_flags(),
-        ) {
-            // SAFETY: frame baru, belum dipetakan di mana pun.
-            unsafe { frame::free(frame, 0) };
-            return Err(error);
-        }
-        Ok(())
+    /// Mencatat wilayah baru di `[start, end)` (rata halaman, harus bebas).
+    /// Halamannya diberi frame berisi nol saat pertama disentuh.
+    pub fn map_region(&mut self, start: u64, end: u64, protection: Protection) {
+        debug_assert!(self.is_free(start, end));
+        self.vmas.insert(start, Vma { end, protection });
     }
 
     /// Memotong wilayah supaya ada batas tepat di `at`.
@@ -184,40 +212,56 @@ impl AddressSpace {
         }
     }
 
+    /// Halaman di `[start, end)` yang sudah diberi frame.
+    fn mapped_pages(&self, start: u64, end: u64) -> Vec<(VirtAddr, PhysAddr)> {
+        let mut pages = Vec::new();
+        self.mapper.for_each_user_page(|virt, t| {
+            if (start..end).contains(&virt.as_u64()) {
+                pages.push((virt, t.phys));
+            }
+        });
+        pages
+    }
+
+    /// Melepas halaman yang sudah diberi frame di `[start, end)`.
+    fn drop_pages(&mut self, start: u64, end: u64) {
+        for (virt, _) in self.mapped_pages(start, end) {
+            let old = self.mapper.unmap(virt).expect("listed as mapped");
+            self.flush(virt.as_u64());
+            // SAFETY: pemetaan ini memegang satu referensi ke frame-nya, dan
+            // pemetaannya baru saja dihapus.
+            unsafe { frame::put_user_page(old.phys) };
+        }
+    }
+
     /// Menghapus semua pemetaan di `[start, end)` (rata halaman), seperti
     /// `munmap`. Bagian yang memang kosong dilewati.
     pub fn unmap_region(&mut self, start: u64, end: u64) {
         self.split_at(start);
         self.split_at(end);
-        let starts: alloc::vec::Vec<u64> = self.vmas.range(start..end).map(|(&s, _)| s).collect();
+        let starts: Vec<u64> = self.vmas.range(start..end).map(|(&s, _)| s).collect();
         for vma_start in starts {
-            let vma = self.vmas.remove(&vma_start).expect("listed above");
-            for page in (vma_start..vma.end).step_by(PAGE_SIZE as usize) {
-                if let Ok(old) = self.mapper.unmap(VirtAddr::new(page)) {
-                    self.flush(page);
-                    // SAFETY: halaman user anonim hanya dimiliki address space
-                    // ini, dan pemetaannya baru saja dihapus.
-                    unsafe { frame::free(old.phys, 0) };
-                }
-            }
+            self.vmas.remove(&vma_start);
         }
+        self.drop_pages(start, end);
+    }
+
+    /// Membuang isi `[start, end)` tanpa menghapus wilayahnya
+    /// (`MADV_DONTNEED`): akses berikutnya mendapat halaman nol.
+    pub fn discard(&mut self, start: u64, end: u64) {
+        self.drop_pages(start, end);
     }
 
     /// Mengganti izin `[start, end)` (rata halaman), seperti `mprotect`.
     /// `false` jika ada bagian rentang yang tidak dipetakan.
-    pub fn protect_region(
-        &mut self,
-        start: u64,
-        end: u64,
-        protection: Protection,
-    ) -> Result<bool, MapError> {
+    pub fn protect_region(&mut self, start: u64, end: u64, protection: Protection) -> bool {
         let mut cursor = start;
         for (&vma_start, vma) in self.vmas.range(..end) {
             if vma.end <= cursor {
                 continue;
             }
             if vma_start > cursor {
-                return Ok(false);
+                return false;
             }
             cursor = vma.end;
             if cursor >= end {
@@ -225,7 +269,7 @@ impl AddressSpace {
             }
         }
         if cursor < end {
-            return Ok(false);
+            return false;
         }
 
         self.split_at(start);
@@ -233,32 +277,14 @@ impl AddressSpace {
         for vma in self.vmas.range_mut(start..end).map(|(_, vma)| vma) {
             vma.protection = protection;
         }
-        for page in (start..end).step_by(PAGE_SIZE as usize) {
-            let virt = VirtAddr::new(page);
-            if self.mapper.translate(virt).is_some() {
-                self.mapper
-                    .update_flags(virt, protection.page_flags())
-                    .expect("user pages are 4 KiB");
-                self.flush(page);
-            } else if !protection.is_none() {
-                // Halaman `PROT_NONE` yang belum pernah diberi frame.
-                self.map_new_page(page, protection)?;
-            }
+        for (virt, phys) in self.mapped_pages(start, end) {
+            let shared = frame::user_page_refs(phys) > 1;
+            self.mapper
+                .update_flags(virt, protection.page_flags(shared))
+                .expect("user pages are 4 KiB");
+            self.flush(virt.as_u64());
         }
-        Ok(true)
-    }
-
-    /// Mengisi nol semua halaman yang sudah diberi frame di `[start, end)`
-    /// (rata halaman), apa pun izinnya.
-    pub fn zero_mapped(&mut self, start: u64, end: u64) {
-        for page in (start..end).step_by(PAGE_SIZE as usize) {
-            if let Some(translation) = self.mapper.translate(VirtAddr::new(page)) {
-                let frame = phys_to_virt(translation.phys).as_mut_ptr::<u8>();
-                // SAFETY: frame halaman user ini hanya dimiliki address space
-                // ini, dan proses tidak sedang berjalan.
-                unsafe { frame.write_bytes(0, PAGE_SIZE as usize) };
-            }
-        }
+        true
     }
 
     /// Mencari rentang bebas sepanjang `len` di bawah `top`, dari atas ke
@@ -293,15 +319,10 @@ impl AddressSpace {
         let old_end = align_up(self.brk, PAGE_SIZE);
         let new_end = align_up(addr, PAGE_SIZE);
         if new_end > old_end {
-            if !self.is_free(old_end, new_end)
-                || self
-                    .map_region(old_end, new_end, Protection::READ_WRITE)
-                    .is_err()
-            {
-                // Halaman yang sempat dipetakan dilepas lagi.
-                self.unmap_region(old_end, new_end);
+            if !self.is_free(old_end, new_end) {
                 return self.brk;
             }
+            self.map_region(old_end, new_end, Protection::READ_WRITE);
         } else if new_end < old_end {
             self.unmap_region(new_end, old_end);
         }
@@ -309,43 +330,101 @@ impl AddressSpace {
         self.brk
     }
 
-    pub fn root(&self) -> PhysAddr {
-        self.mapper.root()
+    // --- Page fault -----------------------------------------------------
+
+    /// Menyelesaikan page fault di `addr`: memberi frame pada halaman yang
+    /// belum pernah disentuh, atau menyalin halaman copy-on-write yang
+    /// ditulis. Gagal jika wilayahnya tidak ada atau tidak mengizinkan akses
+    /// itu; program lalu dihentikan (SIGSEGV).
+    pub fn resolve_fault(&mut self, addr: u64, access: Access) -> Result<(), FaultError> {
+        let protection = self
+            .vma_at(addr)
+            .map(|vma| vma.protection)
+            .filter(|p| p.allows(access))
+            .ok_or(FaultError::BadAccess)?;
+        let page = addr & !(PAGE_SIZE - 1);
+        let virt = VirtAddr::new(page);
+        match self.mapper.translate(virt) {
+            None => {
+                let new = frame::alloc_user_page().ok_or(FaultError::OutOfMemory)?;
+                if self
+                    .mapper
+                    .map(virt, new, PageSize::Size4K, protection.page_flags(false))
+                    .is_err()
+                {
+                    // SAFETY: frame baru, belum dipetakan di mana pun.
+                    unsafe { frame::put_user_page(new) };
+                    return Err(FaultError::OutOfMemory);
+                }
+            }
+            Some(t) if access == Access::Write && !t.flags.contains(PageFlags::WRITE) => {
+                if frame::user_page_refs(t.phys) > 1 {
+                    // Masih dipakai proses lain: salin ke frame sendiri.
+                    let copy = frame::alloc_user_page().ok_or(FaultError::OutOfMemory)?;
+                    // SAFETY: kedua frame halaman 4 KiB di direct map; yang lama
+                    // hanya dibaca, yang baru belum dipakai siapa pun.
+                    unsafe {
+                        phys_to_virt(copy)
+                            .as_mut_ptr::<u8>()
+                            .copy_from_nonoverlapping(
+                                phys_to_virt(t.phys).as_ptr::<u8>(),
+                                PAGE_SIZE as usize,
+                            );
+                    }
+                    self.mapper.unmap(virt).expect("translated above");
+                    self.mapper
+                        .map(virt, copy, PageSize::Size4K, protection.page_flags(false))
+                        .expect("slot was just cleared");
+                    // SAFETY: pemetaan lama memegang satu referensi ke frame itu.
+                    unsafe { frame::put_user_page(t.phys) };
+                } else {
+                    // Pemilik terakhir: cukup buka izin tulis lagi.
+                    self.mapper
+                        .update_flags(virt, protection.page_flags(false))
+                        .expect("user pages are 4 KiB");
+                }
+                self.flush(page);
+            }
+            // Fault yang sudah diselesaikan, misalnya oleh `copy_*_user`.
+            Some(_) => {}
+        }
+        Ok(())
     }
 
-    /// Memuat page table ini ke CR3 jika belum.
-    pub fn activate(&self) {
-        if paging::active_root() != self.root() {
-            // SAFETY: separuh atas berbagi dengan page table kernel, jadi kode,
-            // data, dan stack kernel tetap terpetakan.
-            unsafe { paging::activate(self.root()) };
-        }
-    }
+    // --- Akses dari kernel ---------------------------------------------
 
     /// Memanggil `f` untuk setiap potongan `[addr, addr + len)` yang berada di
-    /// satu halaman, dengan alamat direct map-nya. Ditolak jika ada bagian
-    /// yang di luar ruang user, tidak dipetakan untuk user, atau (jika
-    /// `write`) tidak bisa ditulis.
+    /// satu halaman, dengan alamat direct map-nya. Halaman yang belum diberi
+    /// frame atau masih copy-on-write diselesaikan lebih dulu, seolah program
+    /// sendiri yang menyentuhnya.
     fn for_each_chunk(
-        &self,
+        &mut self,
         addr: u64,
         len: usize,
-        write: bool,
+        access: Access,
         mut f: impl FnMut(*mut u8, usize, usize),
     ) -> Result<(), Fault> {
         let end = addr
             .checked_add(len as u64)
             .filter(|&end| end <= USER_END)
             .ok_or(Fault { address: addr })?;
+        let usable = |t: &paging::Translation| {
+            t.flags.contains(PageFlags::USER)
+                && (access != Access::Write || t.flags.contains(PageFlags::WRITE))
+        };
         let mut current = addr;
         while current < end {
             let fault = Fault { address: current };
-            let translation = self.mapper.translate(VirtAddr::new(current)).ok_or(fault)?;
-            if !translation.flags.contains(PageFlags::USER)
-                || (write && !translation.flags.contains(PageFlags::WRITE))
-            {
-                return Err(fault);
-            }
+            let translation = match self.mapper.translate(VirtAddr::new(current)) {
+                Some(t) if usable(&t) => t,
+                _ => {
+                    self.resolve_fault(current, access).map_err(|_| fault)?;
+                    self.mapper
+                        .translate(VirtAddr::new(current))
+                        .filter(usable)
+                        .ok_or(fault)?
+                }
+            };
             let page_end = (current & !(PAGE_SIZE - 1)) + PAGE_SIZE;
             let chunk = (page_end.min(end) - current) as usize;
             let offset = (current - addr) as usize;
@@ -356,48 +435,90 @@ impl AddressSpace {
     }
 
     /// Menyalin dari memori user (seperti `copy_from_user` di Linux).
-    pub fn copy_from_user(&self, addr: u64, buffer: &mut [u8]) -> Result<(), Fault> {
-        self.for_each_chunk(addr, buffer.len(), false, |src, offset, len| {
+    pub fn copy_from_user(&mut self, addr: u64, buffer: &mut [u8]) -> Result<(), Fault> {
+        self.for_each_chunk(addr, buffer.len(), Access::Read, |src, offset, len| {
             // SAFETY: `src` menunjuk `len` byte halaman user di direct map,
             // dan proses tidak sedang berjalan (kita berada di task-nya).
             unsafe { src.copy_to_nonoverlapping(buffer[offset..].as_mut_ptr(), len) };
         })
     }
 
-    /// Menyalin ke memori user; halaman tujuan harus bisa ditulis user.
-    pub fn copy_to_user(&self, addr: u64, data: &[u8]) -> Result<(), Fault> {
-        self.for_each_chunk(addr, data.len(), true, |dst, offset, len| {
+    /// Menyalin ke memori user; halaman tujuan harus bisa ditulis program.
+    pub fn copy_to_user(&mut self, addr: u64, data: &[u8]) -> Result<(), Fault> {
+        self.for_each_chunk(addr, data.len(), Access::Write, |dst, offset, len| {
             // SAFETY: seperti `copy_from_user`.
             unsafe { dst.copy_from_nonoverlapping(data[offset..].as_ptr(), len) };
         })
     }
 
-    /// Menulis ke halaman user tanpa memeriksa izin tulis, untuk loader
-    /// (misalnya mengisi segmen kode yang baca-saja bagi program).
-    pub fn write_initial(&self, addr: u64, data: &[u8]) -> Result<(), Fault> {
-        self.for_each_chunk(addr, data.len(), false, |dst, offset, len| {
-            // SAFETY: seperti `copy_from_user`.
+    /// Menulis isi image ke halaman user tanpa memeriksa izin tulis, untuk
+    /// loader (misalnya segmen kode yang baca-saja bagi program).
+    pub fn write_initial(&mut self, addr: u64, data: &[u8]) -> Result<(), Fault> {
+        self.for_each_chunk(addr, data.len(), Access::Read, |dst, offset, len| {
+            // SAFETY: seperti `copy_from_user`; halaman baru dan belum dibagi
+            // dengan proses lain.
             unsafe { dst.copy_from_nonoverlapping(data[offset..].as_ptr(), len) };
         })
+    }
+
+    // --- fork -------------------------------------------------------------
+
+    /// Salinan address space ini untuk proses anak (`fork`). Semua frame
+    /// dibagi; halaman yang bisa ditulis menjadi copy-on-write di kedua
+    /// proses.
+    pub fn fork(&mut self) -> Result<AddressSpace, OutOfMemory> {
+        let mut child = AddressSpace::new()?;
+        child.vmas = self.vmas.clone();
+        child.brk_start = self.brk_start;
+        child.brk = self.brk;
+
+        let mut pages = Vec::new();
+        self.mapper
+            .for_each_user_page(|virt, t| pages.push((virt, t)));
+        for (virt, t) in pages {
+            let shared_flags = t.flags.without(PageFlags::WRITE);
+            // Referensi untuk anak diambil sebelum pemetaan; jika pemetaan
+            // gagal, referensi itu dilepas lagi di sini.
+            frame::get_user_page(t.phys);
+            if child
+                .mapper
+                .map(virt, t.phys, PageSize::Size4K, shared_flags)
+                .is_err()
+            {
+                // SAFETY: referensi yang baru diambil dan belum dipetakan.
+                unsafe { frame::put_user_page(t.phys) };
+                return Err(OutOfMemory);
+            }
+            if t.flags.contains(PageFlags::WRITE) {
+                self.mapper
+                    .update_flags(virt, shared_flags)
+                    .expect("user pages are 4 KiB");
+            }
+        }
+        if self.is_active() {
+            // Memuat ulang CR3 membuang semua entri TLB non-global, termasuk
+            // izin tulis lama di proses induk.
+            // SAFETY: page table yang sama yang sedang aktif.
+            unsafe { paging::activate(self.root()) };
+        }
+        Ok(child)
     }
 }
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
-        if paging::active_root() == self.root() {
+        if self.is_active() {
             // SAFETY: page table kernel memetakan semua yang dipakai kernel.
             unsafe { paging::activate(kernel_root()) };
         }
         // Page table ini tidak aktif di CPU mana pun (hanya ada satu CPU, dan
         // baru saja dipindah), jadi TLB tidak perlu dibersihkan.
-        self.mapper.clear_user_half(|phys, freed| {
-            let order = match freed {
-                Freed::Page(PageSize::Size4K) | Freed::Table => 0,
-                Freed::Page(size) => unreachable!("user pages are 4 KiB, found {size:?}"),
-            };
-            // SAFETY: halaman user dan page table-nya hanya dimiliki address
-            // space ini, yang tidak dipakai lagi.
-            unsafe { frame::free(phys, order) };
+        self.mapper.clear_user_half(|phys, freed| match freed {
+            // SAFETY: setiap pemetaan memegang satu referensi ke frame-nya.
+            Freed::Page(PageSize::Size4K) => unsafe { frame::put_user_page(phys) },
+            Freed::Page(size) => unreachable!("user pages are 4 KiB, found {size:?}"),
+            // SAFETY: page table hanya dimiliki address space ini.
+            Freed::Table => unsafe { frame::free(phys, 0) },
         });
         // SAFETY: PML4 hanya dimiliki address space ini. Separuh atasnya milik
         // kernel dan tidak dibebaskan.

@@ -17,7 +17,7 @@ const KERNEL_PACKAGE: &str = "krypton";
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 /// Crate yang dikompilasi untuk target bare-metal, jadi juga dicek clippy untuk target itu.
 const KERNEL_CRATES: &[&str] = &[
-    "krypton", "acpi", "arch", "console", "cpio", "elf", "kasync", "ktest", "mm",
+    "krypton", "acpi", "arch", "console", "cpio", "elf", "kasync", "ktest", "mm", "tty",
 ];
 
 /// Program user di `userland/` yang dimasukkan ke `/bin` di initramfs.
@@ -31,11 +31,14 @@ const USER_PROGRAMS: &[&str] = &[
     "spin",
     "memory",
     "readonly_write",
+    "fork",
+    "stack",
+    "ttyread",
 ];
 
 /// Program Linux biasa (Rust std + musl, static-pie) di `userland/musl/`,
 /// juga dimasukkan ke `/bin`.
-const MUSL_PROGRAMS: &[&str] = &["musl-hello"];
+const MUSL_PROGRAMS: &[&str] = &["musl-hello", "minish"];
 const MUSL_TARGET: &str = "x86_64-unknown-linux-musl";
 
 const LIMINE_VERSION: &str = "11.4.1";
@@ -370,6 +373,7 @@ fn run_qemu(paths: &Paths, opts: &Options) -> Result {
         let release = if opts.release { " --release" } else { "" };
         eprintln!("QEMU is paused; attach with `cargo xtask gdb{release}` in another terminal");
     }
+    eprintln!("serial console on this terminal; press Ctrl-A X to quit QEMU");
     exec(&mut qemu)
 }
 
@@ -530,9 +534,24 @@ fn qemu_command(
     let mut qemu = Command::new("qemu-system-x86_64");
     qemu.args(["-machine", "q35", "-m", &opts.memory])
         .args(["-smp", &opts.smp.to_string()])
-        .args(["-serial", "stdio", "-no-reboot"])
+        .arg("-no-reboot")
         .arg("-cdrom")
         .arg(iso);
+    if test {
+        qemu.args(["-serial", "stdio"]);
+    } else {
+        // Serial adalah terminal shell: `^C` diteruskan ke guest
+        // (`signal=off`), dan monitor QEMU di-multiplex di sana (Ctrl-A C);
+        // keluar dengan Ctrl-A X.
+        qemu.args([
+            "-chardev",
+            "stdio,id=serial0,mux=on,signal=off",
+            "-serial",
+            "chardev:serial0",
+            "-mon",
+            "chardev=serial0,mode=readline",
+        ]);
+    }
 
     // KVM jauh lebih cepat, tapi breakpoint GDB lebih andal di TCG.
     if uses_kvm(opts) {

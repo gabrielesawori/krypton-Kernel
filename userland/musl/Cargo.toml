@@ -3,7 +3,7 @@
 # `x86_64-unknown-linux-musl`, bukan target bare-metal.
 [workspace]
 resolver = "3"
-members = ["hello"]
+members = ["hello", "minish"]
 
 [workspace.package]
 version = "0.2.0"

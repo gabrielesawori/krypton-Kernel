@@ -9,18 +9,28 @@
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 
+pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_MMAP: u64 = 9;
 pub const SYS_MPROTECT: u64 = 10;
 pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_BRK: u64 = 12;
+pub const SYS_IOCTL: u64 = 16;
 pub const SYS_MADVISE: u64 = 28;
 pub const SYS_SCHED_YIELD: u64 = 24;
 pub const SYS_GETPID: u64 = 39;
+pub const SYS_FORK: u64 = 57;
+pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
+pub const SYS_WAIT4: u64 = 61;
+pub const SYS_KILL: u64 = 62;
+pub const SYS_GETPPID: u64 = 110;
 pub const SYS_EXIT_GROUP: u64 = 231;
 
+pub const ENOENT: i64 = 2;
+pub const ESRCH: i64 = 3;
 pub const EBADF: i64 = 9;
+pub const ECHILD: i64 = 10;
 pub const ENOMEM: i64 = 12;
 pub const EFAULT: i64 = 14;
 pub const EEXIST: i64 = 17;
@@ -35,6 +45,10 @@ pub const MAP_FIXED: u64 = 0x10;
 pub const MAP_ANONYMOUS: u64 = 0x20;
 pub const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 pub const MADV_DONTNEED: u64 = 4;
+pub const WNOHANG: u64 = 1;
+pub const SIGKILL: u64 = 9;
+pub const SIGSEGV: u64 = 11;
+pub const SIGTERM: u64 = 15;
 
 /// Syscall dengan sampai tiga argumen. Hasil negatif adalah `-errno`.
 ///
@@ -135,6 +149,73 @@ pub unsafe fn poke(addr: u64, value: u8) {
 pub fn write(fd: u64, bytes: &[u8]) -> i64 {
     // SAFETY: `bytes` adalah buffer yang valid sepanjang `len`.
     unsafe { syscall3(SYS_WRITE, fd, bytes.as_ptr() as u64, bytes.len() as u64) }
+}
+
+pub fn read(fd: u64, buffer: &mut [u8]) -> i64 {
+    // SAFETY: `buffer` adalah buffer yang valid dan bisa ditulis sepanjang
+    // `len`.
+    unsafe {
+        syscall3(
+            SYS_READ,
+            fd,
+            buffer.as_mut_ptr() as u64,
+            buffer.len() as u64,
+        )
+    }
+}
+
+/// `ioctl` dengan argumen pointer.
+///
+/// # Safety
+///
+/// `arg` harus menunjuk ke objek yang sesuai dengan `request`.
+pub unsafe fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
+    // SAFETY: dijamin pemanggil.
+    unsafe { syscall3(SYS_IOCTL, fd, request, arg) }
+}
+
+pub fn fork() -> i64 {
+    // SAFETY: anak mendapat salinan copy-on-write dari seluruh memori.
+    unsafe { syscall3(SYS_FORK, 0, 0, 0) }
+}
+
+/// `execve` dengan path, argv, dan envp berakhiran NUL.
+///
+/// # Safety
+///
+/// `path` harus berakhiran NUL; `argv` dan `envp` harus array pointer
+/// string berakhiran NUL yang diakhiri pointer nol.
+pub unsafe fn execve(path: &[u8], argv: &[*const u8], envp: &[*const u8]) -> i64 {
+    // SAFETY: dijamin pemanggil.
+    unsafe {
+        syscall3(
+            SYS_EXECVE,
+            path.as_ptr() as u64,
+            argv.as_ptr() as u64,
+            envp.as_ptr() as u64,
+        )
+    }
+}
+
+/// `wait4(pid, &status, options, NULL)`.
+pub fn wait4(pid: i64, status: &mut i32, options: u64) -> i64 {
+    // SAFETY: `status` adalah `i32` yang bisa ditulis.
+    unsafe {
+        syscall6(
+            SYS_WAIT4,
+            [pid as u64, status as *mut i32 as u64, options, 0, 0, 0],
+        )
+    }
+}
+
+pub fn kill(pid: i64, signal: u64) -> i64 {
+    // SAFETY: tanpa pointer.
+    unsafe { syscall3(SYS_KILL, pid as u64, signal, 0) }
+}
+
+pub fn getppid() -> i64 {
+    // SAFETY: tanpa argumen.
+    unsafe { syscall3(SYS_GETPPID, 0, 0, 0) }
 }
 
 pub fn getpid() -> i64 {

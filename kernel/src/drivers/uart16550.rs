@@ -16,7 +16,10 @@ const LINE_STATUS: u16 = 5;
 
 const LINE_CONTROL_DLAB: u8 = 1 << 7;
 const LINE_CONTROL_8N1: u8 = 0b11;
+const LINE_STATUS_DATA_READY: u8 = 1 << 0;
 const LINE_STATUS_TX_EMPTY: u8 = 1 << 5;
+/// IER: interrupt saat ada byte masuk.
+const INTERRUPT_RX_READY: u8 = 1 << 0;
 const MODEM_CONTROL_NORMAL: u8 = 0x0f; // DTR, RTS, OUT1, OUT2
 const MODEM_CONTROL_LOOPBACK: u8 = 0x1e;
 const LOOPBACK_TEST_BYTE: u8 = 0xae;
@@ -95,6 +98,42 @@ impl Uart16550 {
     unsafe fn write_reg(&self, offset: u16, value: u8) {
         // SAFETY: dijamin oleh pemanggil; semua offset register < 8.
         unsafe { Port::new(self.base + offset).write_u8(value) }
+    }
+}
+
+/// Sisi penerima sebuah UART, untuk handler interrupt. Hanya membaca
+/// register data dan status, jadi bisa hidup berdampingan dengan
+/// [`Uart16550`] yang dipakai logger untuk menulis.
+pub struct UartReceiver {
+    base: u16,
+}
+
+impl UartReceiver {
+    /// # Safety
+    ///
+    /// `base` harus port dasar UART 16550 yang sudah diinisialisasi, dan
+    /// hanya ada satu penerima untuk port itu.
+    pub unsafe fn new(base: u16) -> Self {
+        Self { base }
+    }
+
+    /// Menyalakan interrupt "ada byte masuk".
+    pub fn enable_interrupts(&self) {
+        // SAFETY: invariant tipe; OUT2 (yang meneruskan interrupt ke
+        // pengendali) sudah menyala sejak `Uart16550::init`.
+        unsafe { Port::new(self.base + INTERRUPT_ENABLE).write_u8(INTERRUPT_RX_READY) };
+    }
+
+    /// Byte berikutnya yang diterima, jika ada.
+    pub fn read_byte(&self) -> Option<u8> {
+        // SAFETY: invariant tipe; membaca DATA saat status "data ready"
+        // mengambil byte dari FIFO penerima.
+        unsafe {
+            if Port::new(self.base + LINE_STATUS).read_u8() & LINE_STATUS_DATA_READY == 0 {
+                return None;
+            }
+            Some(Port::new(self.base + DATA).read_u8())
+        }
     }
 }
 

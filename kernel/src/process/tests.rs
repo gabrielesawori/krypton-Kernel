@@ -12,6 +12,29 @@ fn run(path: &str) -> (ExitStatus, Vec<u8>) {
     (status, child.process.output())
 }
 
+/// Menunggu sampai `condition` benar, dengan batas waktu supaya tes yang
+/// salah gagal dengan pesan alih-alih menggantung. Batasnya longgar karena
+/// di QEMU tanpa KVM satu `execve` bisa memakan lebih dari satu detik.
+fn wait_for(what: &str, condition: impl Fn() -> bool) {
+    let deadline = time::uptime() + Duration::from_secs(60);
+    while !condition() {
+        assert!(time::uptime() < deadline, "timed out waiting for {what}");
+        block_on(kasync::sleep(Duration::from_millis(1)));
+    }
+}
+
+/// Terminal kembali ke keadaan awal: mode kanonik, tanpa input sisa.
+fn reset_tty() {
+    crate::tty::set_termios(::tty::Termios::DEFAULT, true);
+}
+
+/// Sisa frame setelah tes, dibandingkan dengan sebelumnya. Sisa kecil boleh:
+/// slab heap kernel menyimpan satu slab kosong per kelas.
+fn assert_no_frame_leak(frames_before: usize) {
+    let leaked = frames_before.saturating_sub(frame::stats().free_frames);
+    assert!(leaked < 8, "{leaked} frames not returned after exit");
+}
+
 fn killed_by_segfault_at(status: ExitStatus, expected: u64) -> bool {
     matches!(status, ExitStatus::Killed(KillReason::Segfault { address, .. }) if address == expected)
 }
@@ -22,10 +45,8 @@ ktest::ktest! {
         let (status, output) = run("/bin/hello");
         assert_eq!(status, ExitStatus::Exited(0));
         assert_eq!(output, b"Hello from user space!\n");
-        // Address space (stack 128 KiB, kode, page table) dibebaskan. Sisa
-        // kecil boleh: slab heap kernel menyimpan satu slab kosong per kelas.
-        let leaked = frames_before.saturating_sub(frame::stats().free_frames);
-        assert!(leaked < 8, "{leaked} frames not returned after exit");
+        // Address space (stack, kode, page table) dibebaskan.
+        assert_no_frame_leak(frames_before);
     }
 
     fn syscalls_return_linux_results_and_errors() {
@@ -61,7 +82,7 @@ ktest::ktest! {
         assert!(!child.exit.is_finished());
 
         child.process.kill();
-        assert_eq!(block_on(child.exit), ExitStatus::Killed(KillReason::Requested));
+        assert_eq!(block_on(child.exit), ExitStatus::Killed(KillReason::Signal(SIGKILL)));
     }
 
     fn memory_syscalls_follow_linux_semantics() {
@@ -100,8 +121,92 @@ ktest::ktest! {
              thread-local counter: 3\n"
         );
         // Buffer 8 MiB (lewat `mmap`) dan seluruh address space kembali.
-        let leaked = frames_before.saturating_sub(frame::stats().free_frames);
-        assert!(leaked < 8, "{leaked} frames not returned after exit");
+        assert_no_frame_leak(frames_before);
+    }
+
+    fn fork_copies_on_write_and_wait4_reports_children() {
+        let frames_before = frame::stats().free_frames;
+        let (status, output) = run("/bin/fork");
+        assert_eq!(status, ExitStatus::Exited(0), "check {status:?} failed");
+        // Anak yang menjalankan `/bin/hello` lewat `execve` menulis ke stdout
+        // yang sama dengan induknya.
+        assert_eq!(output, b"Hello from user space!\nfork ok\n");
+        // Frame bersama milik induk dan belasan anak kembali semua.
+        assert_no_frame_leak(frames_before);
+    }
+
+    fn the_stack_grows_on_demand_until_its_limit() {
+        let frames_before = frame::stats().free_frames;
+        let (status, output) = run("/bin/stack");
+        assert_eq!(output, b"stack ok\n");
+        let ExitStatus::Killed(KillReason::Segfault { address, .. }) = status else {
+            panic!("expected a segfault past the stack, got {status:?}");
+        };
+        let below_stack = loader::STACK_BOTTOM - 64 * 1024..loader::STACK_BOTTOM;
+        assert!(below_stack.contains(&address), "fault at {address:#x}");
+        // Stack 8 MiB yang terisi penuh dibebaskan.
+        assert_no_frame_leak(frames_before);
+    }
+
+    fn terminal_lines_are_edited_canonically_and_raw_mode_passes_bytes() {
+        reset_tty();
+        let child = spawn("/bin/ttyread").expect("spawn");
+        // "wrold" diperbaiki dengan empat DEL; `^D` di awal baris berarti
+        // akhir file.
+        crate::tty::inject(b"hello wrold\x7f\x7f\x7f\x7forld\n\x04");
+        wait_for("raw mode", || {
+            !crate::tty::termios().canonical() || child.exit.is_finished()
+        });
+        // Di mode raw, DEL hanyalah byte biasa.
+        crate::tty::inject(b"ab\x7fc");
+        let status = block_on(child.exit);
+        let output = alloc::string::String::from_utf8(child.process.output()).expect("UTF-8");
+        assert_eq!(status, ExitStatus::Exited(0), "output:\n{output}");
+        assert_eq!(output, "line: hello world\neof\nraw: [97, 98, 127, 99]\n");
+        assert!(crate::tty::termios().canonical(), "terminal settings not restored");
+    }
+
+    fn ctrl_c_interrupts_the_foreground_process_group() {
+        reset_tty();
+        let child = spawn("/bin/spin").expect("spawn");
+        assert_eq!(crate::tty::foreground_group(), child.process.pgid());
+        crate::tty::inject(b"\x03");
+        assert_eq!(block_on(child.exit), ExitStatus::Killed(KillReason::Signal(SIGINT)));
+    }
+
+    fn the_shell_runs_builtins_and_programs_with_job_control() {
+        reset_tty();
+        let frames_before = frame::stats().free_frames;
+        let shell = spawn("/bin/minish").expect("spawn");
+        crate::tty::inject(
+            b"echo hello   krypton\nhello\nmusl-hello one two\nnope\necho $?\nspin\n",
+        );
+        // `^C` hanya untuk `spin`: tunggu sampai program itu sudah di-`execve`
+        // dan menjadi foreground. Shell sendiri mengabaikan `^C`.
+        wait_for("spin in the foreground", || {
+            shell.exit.is_finished()
+                || !processes_where(|p| {
+                    p.name() == "spin" && p.pgid() == crate::tty::foreground_group()
+                })
+                .is_empty()
+        });
+        crate::tty::inject(b"\x03echo after $?\nexit 3\n");
+        let status = block_on(shell.exit);
+        let output = alloc::string::String::from_utf8(shell.process.output()).expect("UTF-8");
+        assert_eq!(status, ExitStatus::Exited(3), "output:\n{output}");
+        for expected in [
+            "krypton$ hello krypton\n",
+            "krypton$ Hello from user space!\n",
+            // `argv[0]` adalah nama perintah seperti diketik.
+            "args: [\"musl-hello\", \"one\", \"two\"]\n",
+            "krypton$ minish: nope: not found\n",
+            "krypton$ 127\n",
+            "krypton$ after 130\n",
+        ] {
+            assert!(output.contains(expected), "missing {expected:?} in:\n{output}");
+        }
+        assert_eq!(crate::tty::foreground_group(), shell.process.pgid());
+        assert_no_frame_leak(frames_before);
     }
 
     fn missing_programs_are_reported() {

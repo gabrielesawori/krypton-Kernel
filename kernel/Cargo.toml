@@ -26,6 +26,7 @@ elf.workspace = true
 kasync.workspace = true
 ktest.workspace = true
 mm.workspace = true
+tty.workspace = true
 log.workspace = true
 
 [lints]

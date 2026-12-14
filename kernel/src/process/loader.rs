@@ -8,7 +8,6 @@ use core::fmt;
 use ::elf::{Elf, Kind};
 use ::mm::{PAGE_SIZE, align_down, align_up};
 use arch::x86_64::cpuid;
-use arch::x86_64::paging::MapError;
 use arch::x86_64::user::UserContext;
 
 use super::address_space::{AddressSpace, Fault, Protection};
@@ -22,9 +21,10 @@ pub const MIN_ADDRESS: u64 = 0x1_0000;
 const PIE_BASE: u64 = 0x5555_5540_0000;
 /// Ujung atas stack awal. Halaman di atasnya dibiarkan kosong.
 pub const STACK_TOP: u64 = 0x7fff_ffff_f000;
-/// Ukuran stack awal, dipetakan seluruhnya sekarang. Stack yang tumbuh
-/// sesuai kebutuhan menyusul bersama page fault yang ditangani.
-pub const STACK_SIZE: u64 = 256 * 1024;
+/// Ukuran wilayah stack, sama dengan batas bawaan Linux (`ulimit -s`).
+/// Halamannya diberi frame saat pertama disentuh, jadi stack yang kecil
+/// tetap murah.
+pub const STACK_SIZE: u64 = 8 * 1024 * 1024;
 pub const STACK_BOTTOM: u64 = STACK_TOP - STACK_SIZE;
 
 // Tipe entri auxv.
@@ -59,7 +59,6 @@ pub enum LoadError {
     },
     /// argv dan envp tidak muat di stack awal.
     ArgumentsTooLong,
-    Map(MapError),
 }
 
 impl fmt::Display for LoadError {
@@ -69,14 +68,7 @@ impl fmt::Display for LoadError {
             Self::Dynamic => f.write_str("dynamically linked executables are not supported yet"),
             Self::BadAddress { vaddr } => write!(f, "segment at {vaddr:#x} is outside user space"),
             Self::ArgumentsTooLong => f.write_str("argument list too long"),
-            Self::Map(error) => write!(f, "cannot map memory: {error:?}"),
         }
-    }
-}
-
-impl From<MapError> for LoadError {
-    fn from(error: MapError) -> Self {
-        Self::Map(error)
     }
 }
 
@@ -144,9 +136,9 @@ pub fn load(
         }
     }
     for (start, end, protection) in runs {
-        space.map_region(start, end, protection)?;
+        space.map_region(start, end, protection);
     }
-    space.map_region(STACK_BOTTOM, STACK_TOP, Protection::READ_WRITE)?;
+    space.map_region(STACK_BOTTOM, STACK_TOP, Protection::READ_WRITE);
     space.init_brk(align_up(image_end, PAGE_SIZE));
 
     // Isi file disalin; sisa segmen (`.bss`) sudah nol.
@@ -181,7 +173,7 @@ pub fn load(
 
 /// Penulis stack awal, dari atas ke bawah.
 struct StackWriter<'a> {
-    space: &'a AddressSpace,
+    space: &'a mut AddressSpace,
     top: u64,
 }
 
@@ -207,7 +199,7 @@ impl StackWriter<'_> {
 /// `argc`, `argv[]` + NULL, `envp[]` + NULL, auxv + `AT_NULL`, lalu string
 /// dan data yang ditunjuknya. RSP awal rata 16 byte dan menunjuk `argc`.
 fn build_initial_stack(
-    space: &AddressSpace,
+    space: &mut AddressSpace,
     argv: &[&str],
     envp: &[&str],
     auxv: &[(u64, u64)],
@@ -256,6 +248,6 @@ fn build_initial_stack(
         return Err(LoadError::ArgumentsTooLong);
     }
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    space.copy_to_user(stack_pointer, &bytes)?;
+    writer.space.copy_to_user(stack_pointer, &bytes)?;
     Ok(stack_pointer)
 }

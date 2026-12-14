@@ -14,7 +14,12 @@ const ARCH_GET_GS: u64 = 0x1004;
 const GETRANDOM_MAX: u64 = 0x01ff_ffff;
 
 /// `arch_prctl`: basis segmen FS/GS, dipakai libc untuk thread-local storage.
-pub fn arch_prctl(space: &AddressSpace, ctx: &mut UserContext, code: u64, addr: u64) -> SysResult {
+pub fn arch_prctl(
+    space: &mut AddressSpace,
+    ctx: &mut UserContext,
+    code: u64,
+    addr: u64,
+) -> SysResult {
     match code {
         ARCH_SET_FS | ARCH_SET_GS => {
             if addr >= USER_END {
@@ -36,7 +41,7 @@ pub fn arch_prctl(space: &AddressSpace, ctx: &mut UserContext, code: u64, addr: 
 /// `clock_gettime`. Belum ada RTC, jadi `CLOCK_REALTIME` dihitung dari
 /// saat boot (seolah boot terjadi di epoch 1970). Jam monoton memakai
 /// waktu sejak boot.
-pub fn clock_gettime(space: &AddressSpace, clock: u64, timespec: u64) -> SysResult {
+pub fn clock_gettime(space: &mut AddressSpace, clock: u64, timespec: u64) -> SysResult {
     // REALTIME, MONOTONIC, PROCESS/THREAD_CPUTIME, MONOTONIC_RAW,
     // REALTIME/MONOTONIC_COARSE, BOOTTIME.
     if clock > 7 {
@@ -50,7 +55,7 @@ pub fn clock_gettime(space: &AddressSpace, clock: u64, timespec: u64) -> SysResu
     Ok(0)
 }
 
-pub fn getrandom(space: &AddressSpace, buffer: u64, len: u64) -> SysResult {
+pub fn getrandom(space: &mut AddressSpace, buffer: u64, len: u64) -> SysResult {
     let len = len.min(GETRANDOM_MAX);
     let mut chunk = [0u8; 256];
     let mut done = 0;

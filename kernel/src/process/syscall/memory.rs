@@ -76,10 +76,7 @@ pub fn mmap(space: &mut AddressSpace, addr: u64, len: u64, prot: u64, flags: u64
                 .ok_or(Errno::Nomem)?
         }
     };
-    if space.map_region(start, start + len, protection).is_err() {
-        space.unmap_region(start, start + len);
-        return Err(Errno::Nomem);
-    }
+    space.map_region(start, start + len, protection);
     Ok(start)
 }
 
@@ -99,11 +96,11 @@ pub fn mprotect(space: &mut AddressSpace, addr: u64, len: u64, prot: u64) -> Sys
         };
     }
     let end = range(addr, len)?;
-    match space.protect_region(addr, end, protection) {
-        Ok(true) => Ok(0),
+    if space.protect_region(addr, end, protection) {
+        Ok(0)
+    } else {
         // Ada bagian rentang yang tidak dipetakan.
-        Ok(false) => Err(Errno::Nomem),
-        Err(_) => Err(Errno::Nomem),
+        Err(Errno::Nomem)
     }
 }
 
@@ -121,7 +118,7 @@ pub fn madvise(space: &mut AddressSpace, addr: u64, len: u64, advice: u64) -> Sy
     }
     let end = range(addr, len)?;
     if advice == MADV_DONTNEED {
-        space.zero_mapped(addr, end);
+        space.discard(addr, end);
     }
     Ok(0)
 }

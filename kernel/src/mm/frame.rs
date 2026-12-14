@@ -2,8 +2,13 @@
 //!
 //! Membungkus [`mm::buddy::BuddyAllocator`] dengan lock. Metadata per frame
 //! diletakkan di awal region RAM terbesar dan diakses lewat direct map.
+//!
+//! Halaman user punya refcount sendiri (atomik, di luar lock allocator):
+//! copy-on-write membuat satu frame dipetakan beberapa proses, dan frame baru
+//! dikembalikan saat referensi terakhirnya dilepas.
 
 use core::mem::{MaybeUninit, size_of};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use mm::buddy::{BuddyAllocator, FrameInfo};
 use mm::{PAGE_SIZE, Pfn, PhysAddr, align_down, align_up};
@@ -14,6 +19,14 @@ use crate::sync::SpinLock;
 use crate::units::Bytes;
 
 static ALLOCATOR: SpinLock<Option<BuddyAllocator<'static>>> = SpinLock::new(None);
+
+/// Refcount halaman user, satu per frame di `[first, first + counts.len())`.
+struct RefTable {
+    first: u64,
+    counts: &'static [AtomicU32],
+}
+
+static REFS: crate::sync::Once<RefTable> = crate::sync::Once::new();
 
 /// Statistik allocator frame.
 #[derive(Clone, Copy, Debug)]
@@ -38,7 +51,11 @@ pub(super) fn init(memory_map: &[&MemmapEntry]) {
     let start = usable().map(|(s, _)| s).min().expect("no usable memory");
     let end = usable().map(|(_, e)| e).max().expect("no usable memory");
     let needed = BuddyAllocator::frames_needed(Pfn::new(start), Pfn::new(end));
-    let metadata_frames = align_up((needed * size_of::<FrameInfo>()) as u64, PAGE_SIZE) / PAGE_SIZE;
+    // Metadata buddy, lalu tabel refcount untuk setiap frame yang dikelola.
+    let refs_offset = align_up((needed * size_of::<FrameInfo>()) as u64, 8);
+    let ref_count = (end - start) as usize;
+    let metadata_bytes = refs_offset + (ref_count * size_of::<AtomicU32>()) as u64;
+    let metadata_frames = align_up(metadata_bytes, PAGE_SIZE) / PAGE_SIZE;
 
     let (metadata_start, _) = usable()
         .filter(|(s, e)| e - s >= metadata_frames)
@@ -52,6 +69,22 @@ pub(super) fn init(memory_map: &[&MemmapEntry]) {
     // hidup selamanya dan hanya diakses lewat slice ini.
     let storage: &'static mut [MaybeUninit<FrameInfo>] =
         unsafe { core::slice::from_raw_parts_mut(storage_ptr, needed) };
+
+    let refs_ptr = storage_ptr
+        .cast::<u8>()
+        .wrapping_add(refs_offset as usize)
+        .cast::<AtomicU32>();
+    // SAFETY: tabel refcount ada di bagian region metadata yang sama, sesudah
+    // metadata buddy dan rata 8 byte. Diisi nol dulu, yang merupakan
+    // `AtomicU32` yang sah.
+    let counts = unsafe {
+        refs_ptr.write_bytes(0, ref_count);
+        core::slice::from_raw_parts(refs_ptr, ref_count)
+    };
+    REFS.set(RefTable {
+        first: start,
+        counts,
+    });
 
     let mut allocator = BuddyAllocator::new(storage, Pfn::new(start), Pfn::new(end));
     for (s, e) in usable() {
@@ -100,6 +133,48 @@ pub fn alloc_zeroed(order: usize) -> Option<PhysAddr> {
 /// Tidak boleh ada yang memakai memori blok ini lagi setelah dibebaskan.
 pub unsafe fn free(addr: PhysAddr, order: usize) {
     with_allocator(|a| a.free(addr.pfn(), order));
+}
+
+fn refs(frame: PhysAddr) -> &'static AtomicU32 {
+    let table = REFS.get().expect("frame allocator not initialized");
+    let index = frame.pfn().as_u64().checked_sub(table.first);
+    index
+        .and_then(|i| table.counts.get(i as usize))
+        .unwrap_or_else(|| panic!("frame {frame:#x} is not managed by the frame allocator"))
+}
+
+/// Frame baru berisi nol untuk halaman user, dengan satu referensi.
+pub fn alloc_user_page() -> Option<PhysAddr> {
+    let frame = alloc_zeroed(0)?;
+    refs(frame).store(1, Ordering::Relaxed);
+    Some(frame)
+}
+
+/// Menambah referensi ke halaman user (copy-on-write saat `fork`).
+pub fn get_user_page(frame: PhysAddr) {
+    let previous = refs(frame).fetch_add(1, Ordering::Relaxed);
+    assert!(previous > 0, "get_user_page on a free frame {frame:#x}");
+}
+
+/// Jumlah address space yang memetakan halaman user ini.
+pub fn user_page_refs(frame: PhysAddr) -> u32 {
+    refs(frame).load(Ordering::Acquire)
+}
+
+/// Melepas satu referensi ke halaman user; frame dikembalikan ke allocator
+/// jika itu referensi terakhir.
+///
+/// # Safety
+///
+/// Pemanggil memegang referensi itu dan tidak memakai frame lagi lewat
+/// referensi tersebut.
+pub unsafe fn put_user_page(frame: PhysAddr) {
+    let previous = refs(frame).fetch_sub(1, Ordering::AcqRel);
+    assert!(previous > 0, "put_user_page on a free frame {frame:#x}");
+    if previous == 1 {
+        // SAFETY: referensi terakhir baru saja dilepas.
+        unsafe { free(frame, 0) };
+    }
 }
 
 pub fn stats() -> Stats {

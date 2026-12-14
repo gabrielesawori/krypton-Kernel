@@ -16,7 +16,9 @@ sebuah *future*.
 > executor `kasync` (lihat [model async](docs/design/async-model.md)), dan
 > CPU tidur dengan `hlt` saat tidak ada yang siap. Menuju v0.3, kernel sudah
 > menjalankan binary Linux biasa (Rust std yang di-link statis dengan musl,
-> tanpa modifikasi) dari initramfs di user mode (lihat
+> tanpa modifikasi) dari initramfs di user mode, lengkap dengan `fork`
+> copy-on-write, `execve`, `wait4`, dan terminal serial. Setelah boot, shell
+> mini (`minish`) menunggu perintah di konsol serial (lihat
 > [user mode](docs/design/user-mode.md)). Rencana lengkap menuju v1.0 ada di
 > [ROADMAP.md](ROADMAP.md).
 
@@ -53,6 +55,11 @@ cargo xtask gdb
 
 Jalankan `cargo xtask help` untuk semua opsi.
 
+Pada `cargo xtask run`, terminal tempat perintah itu dijalankan menjadi
+konsol serial: ketik perintah untuk shell di sana (misalnya `help`, `hello`,
+atau `musl-hello a b`). `Ctrl-C` diteruskan ke program yang sedang berjalan;
+keluar dari QEMU dengan `Ctrl-A X`.
+
 ## Struktur
 
 | Path | Isi |
@@ -63,9 +70,10 @@ Jalankan `cargo xtask help` untuk semua opsi.
 | `crates/arch/` | Lapisan abstraksi hardware; satu-satunya tempat kode khusus arsitektur |
 | `crates/mm/` | Tipe alamat, buddy frame allocator, heap slab, dan stack dengan guard page; diuji di host |
 | `crates/console/` | Konsol teks di atas framebuffer, dengan font Spleen 8x16; diuji di host |
+| `crates/tty/` | Line discipline terminal (mode kanonik dan raw, echo, `termios` Linux, `^C`); diuji di host |
 | `crates/kasync/` | Runtime async kernel: task, executor, timer wheel, `sleep`/`timeout`, primitif sync (`Mutex`, `RwLock`, `Semaphore`, channel, ...), task dump; diuji di host dan dengan loom |
 | `crates/ktest/` | Registri tes in-kernel (makro `ktest!`) |
-| `userland/` | Program user (ring 3) yang dimasukkan ke initramfs: program uji tanpa libc, dan `userland/musl/` berisi program Linux biasa (Rust std + musl) |
+| `userland/` | Program user (ring 3) yang dimasukkan ke initramfs: program uji tanpa libc, dan `userland/musl/` berisi program Linux biasa (Rust std + musl), termasuk shell mini `minish` |
 | `xtask/` | Alat build: kernel, image ISO, QEMU, tes |
 | `ROADMAP.md` | Visi, desain async, dan milestone menuju v1.0 |
 

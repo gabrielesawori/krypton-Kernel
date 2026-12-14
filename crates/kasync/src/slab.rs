@@ -4,7 +4,14 @@
 //! jadi memasukkan dan mengeluarkan O(1) dan tidak mengalokasi kecuali slab
 //! harus tumbuh. Slab terdiri dari potongan [`CHUNK`] slot: ratusan ribu
 //! entri tidak butuh satu alokasi raksasa (heap kernel paling banyak memberi
-//! 4 MiB bersebelahan), dan entri tidak pernah disalin saat slab tumbuh.
+//! 4 MiB bersebelahan).
+//!
+//! Potongan pertama tumbuh bertahap seperti `Vec` biasa, karena kebanyakan
+//! slab kecil: setiap proses punya beberapa antrean tunggu yang jarang berisi
+//! lebih dari satu-dua penunggu, dan potongan penuh (puluhan KiB) untuk
+//! masing-masing akan memboroskan memori. Potongan berikutnya dialokasikan
+//! penuh sekaligus, jadi entri di luar potongan pertama tidak pernah disalin
+//! saat slab tumbuh.
 //!
 //! Slab tidak mencatat generasi. Pemakai yang menyimpan indeks lebih lama
 //! dari entrinya menyimpan generasi sendiri di dalam entri.
@@ -61,7 +68,12 @@ impl<T> Slab<T> {
             return index;
         }
         if self.slots.is_multiple_of(CHUNK) {
-            self.chunks.push(Vec::with_capacity(CHUNK));
+            self.chunks.push(if self.chunks.is_empty() {
+                // Kapasitas berlipat dua sampai tepat `CHUNK`.
+                Vec::new()
+            } else {
+                Vec::with_capacity(CHUNK)
+            });
         }
         self.chunks
             .last_mut()
@@ -104,6 +116,11 @@ impl<T> Slab<T> {
     pub(crate) fn chunk_count(&self) -> usize {
         self.chunks.len()
     }
+
+    #[cfg(test)]
+    fn chunk_capacities(&self) -> Vec<usize> {
+        self.chunks.iter().map(Vec::capacity).collect()
+    }
 }
 
 impl<T> Index<usize> for Slab<T> {
@@ -125,7 +142,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slots_are_reused_and_chunks_never_move() {
+    fn slots_are_reused() {
         let mut slab = Slab::new();
         let a = slab.insert("a");
         let b = slab.insert("b");
@@ -134,13 +151,34 @@ mod tests {
         assert_eq!(slab.remove(a), None, "double remove");
         assert_eq!(slab.get(a), None);
         assert_eq!(slab.insert("c"), a, "freed slot reused");
+        assert_eq!(slab.len(), 2);
+    }
 
-        let first = &raw const slab[b];
-        for i in 0..3 * CHUNK {
-            slab.insert(if i % 2 == 0 { "x" } else { "y" });
+    #[test]
+    fn small_slabs_stay_small_and_later_chunks_never_move() {
+        let mut slab = Slab::new();
+        for _ in 0..3 {
+            slab.insert(0u64);
+        }
+        let small = slab.chunk_capacities();
+        assert!(small[0] < 16, "three entries reserved {small:?} slots");
+
+        // Potongan pertama tumbuh tepat sampai `CHUNK`.
+        for _ in 3..CHUNK + 1 {
+            slab.insert(1);
+        }
+        assert_eq!(slab.chunk_capacities(), [CHUNK, CHUNK]);
+
+        let later = &raw const slab[CHUNK];
+        for _ in 0..2 * CHUNK {
+            slab.insert(2);
         }
         assert_eq!(slab.chunk_count(), 4);
-        assert!(core::ptr::eq(first, &slab[b]), "entries are never moved");
-        assert_eq!(slab.len(), 2 + 3 * CHUNK);
+        assert!(
+            core::ptr::eq(later, &slab[CHUNK]),
+            "later chunks are never moved"
+        );
+        assert_eq!(slab[CHUNK], 1);
+        assert_eq!(slab.len(), 3 * CHUNK + 1);
     }
 }

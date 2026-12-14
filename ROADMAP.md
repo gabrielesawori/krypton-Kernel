@@ -281,8 +281,17 @@ address space mencatat VMA (`brk`, `mmap` anonim, `munmap`, `mprotect`,
 `madvise`), dan syscall untuk TLS, sinyal (pengaturan), `poll`, `writev`,
 `clock_gettime`, serta `getrandom` sudah ada. **Kriteria pertama v0.3
 tercapai:** hello world Rust std yang di-link statis dengan musl berjalan
-tanpa modifikasi. Berikutnya: input konsol, `fork` dengan copy-on-write,
-`execve`, `wait4`, page fault async, lalu busybox `sh`.
+tanpa modifikasi.
+
+Sesudahnya: `fork` dengan copy-on-write (refcount per frame), demand paging
+(stack 8 MiB, heap, dan `mmap` diberi frame saat pertama disentuh),
+`execve`, `wait4` dengan pohon proses (zombie, anak yatim pindah ke init),
+`kill`, process group dan session. Sebagian TTY dari v0.6 dimajukan karena
+shell butuh input: konsol serial dengan line discipline (mode kanonik dan
+raw, echo, `termios`), foreground process group, dan `^C`. Shell mini
+(`minish`, Rust std + musl) kini menjadi init dan menjalankan program dari
+initramfs dengan job control sederhana. Berikutnya: VFS minimal di atas
+initramfs (`open`, `stat`, `getdents64`) supaya busybox `sh` bisa berjalan.
 
 **Cakupan:** entry `syscall`/`sysret` (dengan fallback ke `iretq` untuk RIP
 non-kanonik); `UserContext::enter_user()`; address space per proses; ELF loader

@@ -461,6 +461,49 @@ impl<M: PhysMemory> Mapper<M> {
         }
     }
 
+    /// Memanggil `f` untuk setiap halaman yang dipetakan di separuh bawah
+    /// (user), berurutan menurut alamat.
+    pub fn for_each_user_page(&self, mut f: impl FnMut(VirtAddr, Translation)) {
+        for index in USER_HALF {
+            // SAFETY: entri di PML4 yang valid.
+            let entry = unsafe { self.slot(self.root, index).read() };
+            if entry.is_present() {
+                self.visit_table(entry.address(), 3, (index as u64) << 39, &mut f);
+            }
+        }
+    }
+
+    fn visit_table(
+        &self,
+        table: PhysAddr,
+        level: usize,
+        base: u64,
+        f: &mut impl FnMut(VirtAddr, Translation),
+    ) {
+        let span = 1u64 << (12 + 9 * (level - 1));
+        for index in 0..ENTRY_COUNT {
+            // SAFETY: `table` adalah tabel valid di hierarki ini.
+            let entry = unsafe { self.slot(table, index).read() };
+            if !entry.is_present() {
+                continue;
+            }
+            let virt = base + index as u64 * span;
+            if level == 1 || entry.is_huge() {
+                let size = PageSize::at_level(level);
+                f(
+                    VirtAddr::new(virt),
+                    Translation {
+                        phys: leaf_address(entry, size),
+                        size,
+                        flags: entry.flags(),
+                    },
+                );
+            } else {
+                self.visit_table(entry.address(), level - 1, virt, f);
+            }
+        }
+    }
+
     fn clear_table(
         &mut self,
         table: PhysAddr,
@@ -1027,6 +1070,17 @@ mod tests {
         assert!(m.translate(kernel).is_some());
         assert_eq!(m.translate(VirtAddr::new(0x40_0000)), None);
         m.root = old_root;
+
+        let mut seen = Vec::new();
+        m.for_each_user_page(|virt, t| seen.push((virt.as_u64(), t.phys.as_u64())));
+        assert_eq!(
+            seen,
+            [
+                (0x40_0000, 0x40_0000),
+                (0x40_1000, 0x40_1000),
+                (0x7fff_ffff_e000, 0xff_e000)
+            ]
+        );
 
         let mut pages = Vec::new();
         let mut tables = 0;

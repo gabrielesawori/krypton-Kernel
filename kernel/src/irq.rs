@@ -154,10 +154,6 @@ pub fn local_apic() -> &'static LocalApic {
 
 /// Mengambil satu vektor yang belum dipakai. Vektor tidak pernah
 /// dikembalikan; jumlahnya cukup untuk perangkat platform.
-#[cfg_attr(
-    not(feature = "ktest"),
-    expect(dead_code, reason = "first users are device drivers with IRQs")
-)]
 pub fn allocate_vector() -> u8 {
     let vector = NEXT_VECTOR.fetch_add(1, Ordering::Relaxed);
     assert!(
@@ -180,7 +176,7 @@ pub fn register(vector: u8, handler: fn()) {
 
 #[cfg_attr(
     not(feature = "ktest"),
-    expect(dead_code, reason = "first users are device drivers with IRQs")
+    expect(dead_code, reason = "drivers do not unload yet")
 )]
 pub fn unregister(vector: u8) {
     HANDLERS[usize::from(vector)].store(ptr::null_mut(), Ordering::Release);
@@ -188,10 +184,6 @@ pub fn unregister(vector: u8) {
 
 /// Meneruskan IRQ ISA `irq` sebagai `vector` ke CPU ini, mengikuti override
 /// di MADT (misalnya IRQ 0 yang tersambung ke GSI 2).
-#[cfg_attr(
-    not(feature = "ktest"),
-    expect(dead_code, reason = "first users are device drivers with IRQs")
-)]
 pub fn route_isa_irq(irq: u8, vector: u8) {
     let (gsi, active_low, level) = match platform::get()
         .madt
@@ -221,10 +213,6 @@ pub fn route_isa_irq(irq: u8, vector: u8) {
 }
 
 /// Mengubah entri redirection untuk `gsi`; `None` me-mask-nya.
-#[cfg_attr(
-    not(feature = "ktest"),
-    expect(dead_code, reason = "first users are device drivers with IRQs")
-)]
 pub fn set_gsi(gsi: u32, entry: Option<RedirectionEntry>) {
     let io_apics = IO_APICS.get().expect("interrupts not initialized");
     let ioapic = io_apics
@@ -239,7 +227,7 @@ pub fn set_gsi(gsi: u32, entry: Option<RedirectionEntry>) {
 /// Me-mask IRQ ISA `irq` di GSI-nya (setelah override MADT).
 #[cfg_attr(
     not(feature = "ktest"),
-    expect(dead_code, reason = "first users are device drivers with IRQs")
+    expect(dead_code, reason = "drivers do not unload yet")
 )]
 pub fn mask_isa_irq(irq: u8) {
     let gsi = platform::get()
@@ -300,13 +288,21 @@ mod tests {
             unregister(vector);
         }
 
-        fn io_apic_entries_start_masked() {
+        /// Entri I/O APIC mulai ter-mask; hanya driver yang sudah memasang
+        /// handler (misalnya TTY untuk COM1) yang membukanya.
+        fn only_io_apic_entries_with_handlers_are_unmasked() {
             let io_apics = IO_APICS.get().expect("interrupts initialized");
             assert!(!io_apics.is_empty());
             for ioapic in io_apics {
                 let mut ioapic = ioapic.lock();
                 for gsi in ioapic.gsis() {
-                    assert!(ioapic.entry(gsi).is_masked(), "GSI {gsi} is not masked");
+                    let entry = ioapic.entry(gsi);
+                    let handler = &HANDLERS[usize::from(entry.vector())];
+                    assert!(
+                        entry.is_masked() || !handler.load(Ordering::Acquire).is_null(),
+                        "GSI {gsi} is unmasked without a handler (vector {:#x})",
+                        entry.vector()
+                    );
                 }
             }
         }

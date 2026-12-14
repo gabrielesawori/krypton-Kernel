@@ -20,6 +20,7 @@ mod sync;
 mod tasks;
 mod time;
 mod trap;
+mod tty;
 mod units;
 
 #[cfg(feature = "ktest")]
@@ -29,10 +30,10 @@ mod qemu;
 
 use ::mm::GuardedStack;
 
-/// Program user pertama yang dijalankan setelah boot: binary Linux biasa
-/// (Rust std + musl). Akan menjadi `/init` dari initramfs begitu ada shell.
+/// Program user pertama (pid 1): shell mini (Rust std + musl) di konsol
+/// serial. Busybox `sh` menggantikannya setelah ada VFS.
 #[cfg(not(feature = "ktest"))]
-const INIT: &str = "/bin/musl-hello";
+const INIT: &str = "/bin/minish";
 
 /// Ukuran stack kernel bootstrap processor.
 const BOOT_STACK_SIZE: usize = 256 * 1024;
@@ -91,6 +92,7 @@ extern "C" fn kernel_main() -> ! {
     time::init(platform.hpet.as_ref());
     arch::cpu::enable_interrupts();
     log::debug!("interrupts enabled");
+    tty::init();
 
     #[cfg(feature = "ktest")]
     ktest_runner::run();

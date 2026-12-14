@@ -76,11 +76,13 @@ Setiap thread user adalah task kasync (`process::run_user_thread`):
 
 ```rust
 loop {
+    if let Some(signal) = process.killed_by() { break; }
     space.activate();
     match ctx.enter_user() {
         Trap::Syscall => syscall::dispatch(&process, &mut space, &mut ctx).await,
         Trap::Interrupt(_) => resched = true,
-        Trap::PageFault { .. } | Trap::Exception { .. } => break, // dibunuh
+        Trap::PageFault { address, .. } => space.resolve_fault(address, access)?, // gagal: SIGSEGV
+        Trap::Exception { .. } => break, // dibunuh
     }
     if resched || time::ticks() != slice_start {
         yield_now().await;   // need_resched
@@ -111,8 +113,8 @@ proses itu, lalu menyalin lewat direct map. Akibatnya:
 - SMEP dan SMAP bisa dinyalakan tanpa biaya.
 
 Saat proses selesai, `AddressSpace` membebaskan semua halaman dan page table
-separuh bawah. Tes `hello` dan `musl-hello` memeriksa tidak ada frame yang
-bocor.
+separuh bawah. Tes `hello`, `musl-hello`, `fork`, `stack`, dan shell
+memeriksa tidak ada frame yang bocor.
 
 ### Wilayah memori
 
@@ -124,14 +126,70 @@ heap `brk`, dan pemetaan `mmap` anonim. Tata letaknya:
 | `0x40_0000` | executable biasa (`ET_EXEC`) |
 | `0x5555_5540_0000` | executable static-pie (`ET_DYN`), seperti `ELF_ET_DYN_BASE` di Linux |
 | setelah image | heap `brk`, tumbuh ke atas |
-| di bawah stack | `mmap`, dicari dari atas ke bawah |
-| `0x7fff_ffff_f000` | ujung atas stack awal (256 KiB) |
+| di bawah stack | `mmap`, dicari dari atas ke bawah, dengan jarak 1 MiB dari stack |
+| `0x7fff_ffff_f000` | ujung atas stack (8 MiB) |
 
-Halaman diberi frame saat wilayahnya dibuat, kecuali halaman `PROT_NONE`,
-jadi reservasi besar dan guard page tidak memakan memori. Halaman yang
-di-`mprotect` menjadi `PROT_NONE` tetap dipetakan tanpa bit USER: isinya
-terjaga, dan user maupun `copy_*_user` tidak bisa menyentuhnya.
-`MADV_DONTNEED` mengisi nol halaman anonim, seperti yang dijanjikan Linux.
+### Demand paging dan copy-on-write
+
+Membuat wilayah tidak memberi frame apa pun. Halaman diberi frame berisi nol
+saat pertama kali disentuh (`AddressSpace::resolve_fault`), jadi stack 8 MiB,
+heap, dan reservasi `mmap` yang besar hanya memakan memori sebanyak yang
+dipakai. Akses di luar wilayah, atau yang tidak diizinkan wilayahnya,
+menghasilkan SIGSEGV. `copy_from_user` dan `copy_to_user` menyelesaikan fault
+dengan cara yang sama, seolah program sendiri yang menyentuh halaman itu.
+
+Setiap frame halaman user punya refcount atomik (tabelnya disimpan di samping
+metadata buddy allocator). `fork` tidak menyalin isi memori: kedua proses
+memetakan frame yang sama tanpa izin tulis, dan refcount naik. Tulisan
+pertama memicu fault: jika frame masih dipakai proses lain, isinya disalin ke
+frame baru; jika proses ini pemilik terakhir, izin tulis cukup dikembalikan.
+
+Halaman yang di-`mprotect` menjadi `PROT_NONE` tetap dipetakan tanpa bit
+USER: isinya terjaga, dan user maupun `copy_*_user` tidak bisa
+menyentuhnya. `MADV_DONTNEED` membuang halaman anonim, jadi akses berikutnya
+melihat nol, seperti yang dijanjikan Linux.
+
+Page fault diselesaikan langsung, tanpa `.await`, karena belum ada yang
+perlu ditunggu: semua halaman anonim. Begitu ada pemetaan file (v0.4),
+fault yang perlu membaca dari disk menjadi `.await` di loop yang sama.
+
+## Proses
+
+Setiap proses punya pid, induk, daftar anak, process group, dan session.
+`fork` membuat proses dan task baru dengan address space copy-on-write dan
+`UserContext` yang sama, kecuali RAX = 0. `execve` membangun address space
+baru dari ELF di initramfs; jika berhasil, address space dan register lama
+diganti, dan pengaturan sinyal kembali ke bawaan kecuali yang diabaikan.
+
+Proses yang selesai menjadi zombie sampai induknya memanggil `wait4`, yang
+mengembalikan status dengan encoding Linux (`WIFEXITED`, `WIFSIGNALED`).
+Memori proses sudah dibebaskan sebelum induk diberi tahu. Anak dari proses
+yang selesai pindah ke init (pid 1). Penantian `wait4` dibatalkan dengan
+`EINTR` jika prosesnya dihentikan sinyal, lewat `select` antara penantian
+dan event `killed` milik proses.
+
+Sinyal baru dikirim dalam bentuk sederhana: aksi bawaan (menghentikan
+proses, atau diabaikan untuk SIGCHLD, SIGCONT, sinyal stop, SIGURG, dan
+SIGWINCH) dan `SIG_IGN` dihormati, sedangkan handler buatan program menunggu
+v0.6. Sinyal yang menghentikan proses membatalkan penantiannya dan berlaku
+paling lambat pada detak timer berikutnya.
+
+## Terminal
+
+Konsol adalah port serial COM1. Inputnya mengikuti model
+top-half/bottom-half: handler IRQ 4 hanya menyalin byte dari UART ke ring
+buffer berukuran tetap lalu menyalakan `IrqSignal`; task input memproses
+byte itu lewat line discipline (crate `tty`), menampilkan gema, mengirim
+sinyal, dan membangunkan pembaca.
+
+Line discipline meniru `n_tty` Linux: mode kanonik (satu baris per `read`,
+penyuntingan dengan `ERASE`, `WERASE`, `KILL`, akhir file dengan `^D`) dan
+mode raw (`VMIN`), gema dengan `ECHOCTL`, konversi `ICRNL` dan `ONLCR`, serta
+`^C`, `^\`, `^Z` yang dikirim sebagai SIGINT, SIGQUIT, dan SIGTSTP ke
+foreground process group. Program mengaturnya dengan `ioctl` termios
+(`TCGETS`, `TCSETS*`) dan memindah foreground dengan `TIOCSPGRP`, jadi shell
+bisa menjalankan perintah di process group sendiri dan `^C` hanya
+menghentikan perintah itu.
 
 ## Syscall
 
@@ -141,10 +199,11 @@ mengembalikan `ENOSYS`.
 
 | Kelompok | Syscall |
 |---|---|
-| I/O konsol (fd 0–2) | `read` (selalu akhir file untuk sekarang), `write`, `writev`, `poll`, `ioctl(TIOCGWINSZ)`, `fcntl` |
+| I/O terminal (fd 0–2) | `read`, `write`, `writev`, `poll`, `ioctl` (`TCGETS`, `TCSETS*`, `TIOCGWINSZ`, `TIOCGPGRP`, `TIOCSPGRP`, `TIOCSCTTY`, `FIONREAD`), `fcntl` |
 | Memori | `brk`, `mmap` (anonim), `munmap`, `mprotect`, `madvise` |
-| Sinyal | `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`: pengaturan disimpan dan dilaporkan kembali, pengiriman sinyal menyusul |
-| Thread dan proses | `arch_prctl` (FS/GS untuk TLS), `set_tid_address`, `getpid`, `gettid`, `getppid`, `getuid` dan kawan-kawan, `sched_yield`, `exit`, `exit_group` |
+| Sinyal | `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`: pengaturan disimpan; `kill` dengan aksi bawaan dan `SIG_IGN` |
+| Proses | `fork`, `vfork` (dijalankan sebagai `fork`), `clone` (hanya bentuk `fork`), `execve`, `wait4`, `exit`, `exit_group`, `getpid`, `getppid`, `setpgid`, `getpgid`, `getpgrp`, `setsid`, `getsid` |
+| Thread | `arch_prctl` (FS/GS untuk TLS), `set_tid_address`, `gettid`, `getuid` dan kawan-kawan, `sched_yield` |
 | Lain-lain | `clock_gettime`, `getrandom` |
 
 Daftar ini dipilih dari jalur startup musl dan std Rust. musl menyiapkan TLS
@@ -175,10 +234,16 @@ Stack awal mengikuti ABI System V: `argc`, `argv`, `envp`, lalu auxv berisi
 `AT_UID`/`AT_GID`, `AT_SECURE`, `AT_HWCAP`, `AT_CLKTCK`, `AT_RANDOM` (16 byte
 acak), `AT_EXECFN`, dan `AT_PLATFORM`.
 
+Proses pertama (pid 1) adalah `minish`, shell mini berbasis Rust std dan
+musl. Ia menjalankan program di `/bin` dengan `fork`, `execve`, dan `wait4`
+lewat fungsi musl; `std::process::Command` belum bisa dipakai karena musl
+menjalankannya lewat `posix_spawn`, yang membutuhkan `clone(CLONE_VM |
+CLONE_VFORK)`.
+
 ## Belum ada
 
-- input konsol (`read` dari keyboard atau serial);
-- `fork` dengan copy-on-write, `execve`, dan `wait4`;
-- page fault user yang ditangani secara async (stack tumbuh, demand paging);
-- pemetaan file (`mmap` dengan fd), menunggu VFS;
-- pengiriman sinyal.
+- file dan VFS: fd selain 0–2, `open`, `stat`, `getdents64`, pemetaan file
+  (`mmap` dengan fd), dan `execve` dari path selain initramfs (v0.4);
+- input keyboard PS/2 atau USB; untuk sekarang konsol hanya serial;
+- thread (`clone` dengan `CLONE_VM`) dan `posix_spawn` (v0.6);
+- handler sinyal buatan program, SIGTTIN/SIGTTOU, dan stop/continue (v0.6).

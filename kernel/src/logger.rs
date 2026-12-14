@@ -215,6 +215,25 @@ pub fn attach_console(mut console: Console<'static>) {
     sinks.console = Some(console);
 }
 
+/// Menulis byte mentah (output program user lewat TTY) ke serial dan layar,
+/// tanpa cap waktu dan tanpa masuk riwayat log. Konversi `\n` sudah
+/// dilakukan line discipline.
+pub fn write_raw(bytes: &[u8]) {
+    let mut sinks = SINKS.lock();
+    if let Some(serial) = sinks.serial.as_mut() {
+        for &byte in bytes {
+            serial.write_byte(byte);
+        }
+    }
+    if let Some(console) = sinks.console.as_mut() {
+        console.set_foreground(::console::DEFAULT_FOREGROUND);
+        for &byte in bytes {
+            console.write_byte(byte);
+        }
+        console.flush();
+    }
+}
+
 /// Menampilkan pesan panic di layar.
 ///
 /// Jika lock logger sedang dipegang (panic terjadi di tengah menulis log),
