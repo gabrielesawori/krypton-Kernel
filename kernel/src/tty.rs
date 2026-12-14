@@ -1,4 +1,5 @@
-//! TTY konsol: input dari serial COM1, output ke serial dan layar.
+//! TTY konsol: input dari serial COM1 dan keyboard PS/2, output ke serial
+//! dan layar.
 //!
 //! Input mengikuti model top-half/bottom-half (ROADMAP §4.2):
 //! - handler IRQ 4 (top-half) hanya menyalin byte dari UART ke ring buffer
@@ -6,6 +7,11 @@
 //!   menyalakan [`IrqSignal`];
 //! - task input (bottom-half) mengolah byte itu lewat line discipline
 //!   (echo, penyuntingan baris, `^C`), lalu membangunkan pembaca.
+//!
+//! Keyboard (lihat [`crate::keyboard`]) punya top-half dan task sendiri, yang
+//! menyerahkan byte terjemahannya lewat [`input`]. Serial dan layar adalah
+//! satu terminal yang sama: input dari keduanya digabung, dan output tampil
+//! di keduanya.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -18,19 +24,22 @@ use crate::drivers::uart16550::{COM1, UartReceiver};
 use crate::sync::{Once, SpinLock};
 use crate::{irq, logger, process, tasks};
 
+use ::tty::Winsize;
+
 /// IRQ ISA milik COM1.
 const COM1_IRQ: u8 = 4;
 const RING_SIZE: usize = 256;
+const UART_FIFO_SIZE: usize = 16;
 
 /// Byte dari handler interrupt yang belum diolah.
-struct Ring {
+pub struct Ring {
     bytes: [u8; RING_SIZE],
     head: usize,
     len: usize,
 }
 
 impl Ring {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             bytes: [0; RING_SIZE],
             head: 0,
@@ -40,14 +49,14 @@ impl Ring {
 
     /// Menambah byte; byte dibuang jika ring penuh (seperti FIFO hardware
     /// yang meluap).
-    fn push(&mut self, byte: u8) {
+    pub fn push(&mut self, byte: u8) {
         if self.len < RING_SIZE {
             self.bytes[(self.head + self.len) % RING_SIZE] = byte;
             self.len += 1;
         }
     }
 
-    fn pop(&mut self) -> Option<u8> {
+    pub fn pop(&mut self) -> Option<u8> {
         if self.len == 0 {
             return None;
         }
@@ -65,18 +74,34 @@ static LDISC: SpinLock<LineDiscipline> = SpinLock::new(LineDiscipline::new());
 static READERS: WaitQueue = WaitQueue::new();
 /// Process group yang berada di depan (menerima `^C`).
 static FOREGROUND: AtomicU32 = AtomicU32::new(0);
+/// Ukuran terminal untuk `TIOCGWINSZ`.
+static WINSIZE: SpinLock<Winsize> = SpinLock::new(Winsize::DEFAULT);
 
 /// Menyalakan input serial dan task pengolahnya. Dipanggil setelah
 /// interrupt dan executor siap.
 pub fn init() {
-    // SAFETY: COM1 sudah diinisialisasi logger, dan ini satu-satunya
+    // Layar menentukan ukuran terminal; tanpa layar, 80x25 seperti VT100.
+    // Terminal di ujung serial bisa berbeda ukuran: `stty` mengubahnya.
+    if let Some((columns, rows)) = logger::console_size() {
+        let clamp = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        *WINSIZE.lock() = Winsize::new(clamp(rows), clamp(columns));
+    }
+    tasks::spawn(input_task());
+
+    // Banyak PC modern tidak punya port serial. Tanpa UART, register status
+    // membaca 0xFF dan "ada data" seolah selalu menyala, jadi penerima hanya
+    // dipasang jika logger menemukan UART.
+    if !logger::serial_present() {
+        log::info!("tty: no serial port; console input comes from the keyboard");
+        return;
+    }
+    // SAFETY: COM1 ada dan sudah diinisialisasi logger, dan ini satu-satunya
     // penerima.
     let receiver = RECEIVER.set(unsafe { UartReceiver::new(COM1) });
     let vector = irq::allocate_vector();
     irq::register(vector, serial_interrupt);
     irq::route_isa_irq(COM1_IRQ, vector);
     receiver.enable_interrupts();
-    tasks::spawn(input_task());
     log::debug!("tty: console input on COM1 (IRQ {COM1_IRQ}, vector {vector:#x})");
 }
 
@@ -84,7 +109,12 @@ pub fn init() {
 fn serial_interrupt() {
     if let Some(receiver) = RECEIVER.get() {
         let mut ring = RX.lock();
-        while let Some(byte) = receiver.read_byte() {
+        // FIFO 16550 berisi paling banyak 16 byte; batasnya menjaga handler
+        // tetap singkat jika hardware berperilaku aneh.
+        for _ in 0..UART_FIFO_SIZE * 4 {
+            let Some(byte) = receiver.read_byte() else {
+                break;
+            };
             ring.push(byte);
         }
     }
@@ -173,10 +203,22 @@ pub fn set_foreground_group(pgid: u32) {
     FOREGROUND.store(pgid, Ordering::Relaxed);
 }
 
-/// Seolah `bytes` diketik di serial, untuk tes: lewat jalur yang sama dengan
-/// handler interrupt.
-#[cfg(feature = "ktest")]
-pub fn inject(bytes: &[u8]) {
+pub fn winsize() -> Winsize {
+    *WINSIZE.lock()
+}
+
+/// Mengganti ukuran terminal (`TIOCSWINSZ`); SIGWINCH dikirim ke process
+/// group di depan jika ukurannya berubah, seperti di Linux.
+pub fn set_winsize(winsize: Winsize) {
+    let previous = core::mem::replace(&mut *WINSIZE.lock(), winsize);
+    if previous != winsize {
+        process::signal_group(FOREGROUND.load(Ordering::Relaxed), process::SIGWINCH);
+    }
+}
+
+/// Input terminal dari perangkat selain serial (keyboard), atau dari tes:
+/// diolah lewat jalur yang sama dengan byte dari handler interrupt serial.
+pub fn input(bytes: &[u8]) {
     let mut ring = RX.lock();
     for &byte in bytes {
         ring.push(byte);

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "crates/acpi", "crates/arch", "crates/console", "crates/cpio", "crates/elf", "crates/kasync", "crates/ktest", "crates/mm", "crates/tty", "crates/vfs", "xtask"]
+members = ["kernel", "crates/acpi", "crates/arch", "crates/console", "crates/cpio", "crates/elf", "crates/kasync", "crates/keyboard", "crates/ktest", "crates/mm", "crates/tty", "crates/vfs", "xtask"]
 # `cargo build` di root hanya membangun alat host. Kernel dibangun lewat `cargo xtask`.
 default-members = ["xtask"]
 
@@ -17,6 +17,7 @@ console = { path = "crates/console" }
 cpio = { path = "crates/cpio" }
 elf = { path = "crates/elf" }
 kasync = { path = "crates/kasync" }
+keyboard = { path = "crates/keyboard" }
 ktest = { path = "crates/ktest" }
 mm = { path = "crates/mm" }
 tty = { path = "crates/tty" }

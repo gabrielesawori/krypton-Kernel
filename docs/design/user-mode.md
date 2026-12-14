@@ -178,11 +178,43 @@ paling lambat pada detak timer berikutnya.
 
 ## Terminal
 
-Konsol adalah port serial COM1. Inputnya mengikuti model
-top-half/bottom-half: handler IRQ 4 hanya menyalin byte dari UART ke ring
-buffer berukuran tetap lalu menyalakan `IrqSignal`; task input memproses
-byte itu lewat line discipline (crate `tty`), menampilkan gema, mengirim
-sinyal, dan membangunkan pembaca.
+Konsol adalah satu terminal dengan dua pasang ujung: layar (konsol
+framebuffer) dengan keyboard PS/2, dan port serial COM1. Input dari keduanya
+digabung, dan output tampil di keduanya. Mesin tanpa port serial (banyak PC
+modern) cukup memakai layar dan keyboard; di QEMU, serial adalah terminal
+tempat `cargo xtask run` dijalankan.
+
+Input mengikuti model top-half/bottom-half. Handler IRQ 4 (serial) hanya
+menyalin byte dari UART ke ring buffer berukuran tetap lalu menyalakan
+`IrqSignal`; task input memproses byte itu lewat line discipline (crate
+`tty`), menampilkan gema, mengirim sinyal, dan membangunkan pembaca.
+Keyboard punya jalur yang sama dengan langkah tambahan: handler IRQ 1
+menyalin scancode dari controller i8042, lalu task keyboard
+menerjemahkannya (crate `keyboard`) dan menyerahkan hasilnya ke task input.
+
+Terjemahan keyboard mengikuti keymap US bawaan konsol Linux, sehingga
+program melihat byte yang sama seperti di Linux: Enter mengirim `\r`,
+Backspace mengirim DEL, Ctrl membentuk kode kontrol (`^C` = 0x03), Alt
+memberi awalan ESC, dan panah, Home/End, Insert/Delete, Page Up/Down, serta
+F1–F12 mengirim escape VT. Caps Lock, Num Lock (keypad), dan Scroll Lock
+menyalakan lampu keyboard; protokol lampunya (`0xED`, dijawab `0xFA`)
+berjalan di task keyboard tanpa menunggu. Firmware PC biasanya
+mengemulasikan keyboard USB sebagai PS/2, dan keyboard internal laptop
+umumnya tersambung lewat i8042, jadi jalur ini mencakup sebagian besar
+mesin.
+
+Konsol framebuffer juga berperan sebagai terminal: ia mengurai escape
+ANSI/VT100 yang dipakai program seperti `ash`, `ls --color`, dan `clear`
+(gerak kursor, hapus layar dan baris, sisip dan hapus karakter atau baris,
+wilayah scroll, warna SGR 16, 256, dan 24 bit), menampilkan kursor garis
+bawah, dan menampilkan karakter UTF-8 di luar ASCII sebagai karakter
+pengganti. Log kernel memakai warnanya sendiri tanpa mengubah warna milik
+program.
+
+Ukuran terminal (`TIOCGWINSZ`) diambil dari ukuran konsol layar, atau 80x25
+tanpa layar. `TIOCSWINSZ` (misalnya `stty cols 100 rows 30`) mengubahnya dan
+mengirim SIGWINCH ke foreground process group. Terminal di ujung serial bisa
+berbeda ukuran dengan layar; `stty` dipakai untuk menyesuaikannya.
 
 Line discipline meniru `n_tty` Linux: mode kanonik (satu baris per `read`,
 penyuntingan dengan `ERASE`, `WERASE`, `KILL`, akhir file dengan `^D`) dan
@@ -305,6 +337,8 @@ dipakai karena musl menjalankannya lewat `posix_spawn`, yang membutuhkan
   "can't create pipe" (v0.4);
 - pemetaan file (`mmap` dengan fd), procfs, dan `/dev/urandom` (v0.4);
 - uid/gid dan pemeriksaan izin baca/tulis; semua proses adalah root;
-- input keyboard PS/2 atau USB; untuk sekarang konsol hanya serial;
+- keyboard USB tanpa emulasi PS/2 dari firmware (xHCI dan HID), layout
+  selain US, mouse, beberapa konsol virtual (`Alt+F1`, ...), scrollback, dan
+  laporan terminal ke program (misalnya posisi kursor);
 - thread (`clone` dengan `CLONE_VM`) dan `posix_spawn` (v0.6);
 - handler sinyal buatan program, SIGTTIN/SIGTTOU, dan stop/continue (v0.6).

@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use ::tty::Termios;
+use ::tty::{Termios, Winsize};
 use arch::x86_64::user::USER_END;
 use kasync::{Either, select};
 
@@ -24,6 +24,7 @@ const TIOCSCTTY: u64 = 0x540e;
 const TIOCGPGRP: u64 = 0x540f;
 const TIOCSPGRP: u64 = 0x5410;
 const TIOCGWINSZ: u64 = 0x5413;
+const TIOCSWINSZ: u64 = 0x5414;
 const FIONREAD: u64 = 0x541b;
 const F_DUPFD: u64 = 0;
 const F_GETFD: u64 = 1;
@@ -340,11 +341,12 @@ pub fn ioctl(
             Ok(0)
         }
         TIOCGWINSZ => {
-            // struct winsize { ws_row, ws_col, ws_xpixel, ws_ypixel }.
-            let mut winsize = [0u8; 8];
-            winsize[0..2].copy_from_slice(&25u16.to_le_bytes());
-            winsize[2..4].copy_from_slice(&80u16.to_le_bytes());
-            write_user(space, arg, &winsize)?;
+            write_user(space, arg, &console::winsize().to_bytes())?;
+            Ok(0)
+        }
+        TIOCSWINSZ => {
+            let bytes: [u8; Winsize::SIZE] = read_user(space, arg)?;
+            console::set_winsize(Winsize::from_bytes(&bytes));
             Ok(0)
         }
         TIOCGPGRP => {

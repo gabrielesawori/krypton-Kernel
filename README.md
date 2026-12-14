@@ -17,9 +17,10 @@ sebuah *future*.
 > CPU tidur dengan `hlt` saat tidak ada yang siap. Sejak v0.3, kernel
 > menjalankan binary Linux biasa (Rust std yang di-link statis dengan musl,
 > tanpa modifikasi) dari initramfs di user mode, lengkap dengan `fork`
-> copy-on-write, `execve`, `wait4`, terminal serial, dan sistem file
-> hanya-baca di atas initramfs. Setelah boot, `sh` dari busybox (dibangun
-> statis dengan musl) menunggu perintah di konsol serial (lihat
+> copy-on-write, `execve`, `wait4`, terminal, dan sistem file hanya-baca di
+> atas initramfs. Setelah boot, `sh` dari busybox (dibangun statis dengan
+> musl) menunggu perintah di layar (keyboard PS/2) dan di konsol serial,
+> jadi Krypton juga bisa dicoba di komputer sungguhan (lihat
 > [user mode](docs/design/user-mode.md)). Rencana lengkap menuju v1.0 ada di
 > [ROADMAP.md](ROADMAP.md).
 
@@ -62,12 +63,43 @@ cargo xtask gdb
 
 Jalankan `cargo xtask help` untuk semua opsi.
 
-Pada `cargo xtask run`, terminal tempat perintah itu dijalankan menjadi
-konsol serial: ketik perintah untuk shell di sana (misalnya `ls -l /bin`,
-`uname -a`, `hello`, atau `musl-hello a b`). `Ctrl-C` diteruskan ke program
-yang sedang berjalan; keluar dari QEMU dengan `Ctrl-A X`. Firmware bisa
-menelan ketikan sebelum kernel selesai boot, jadi tunggu sampai prompt
-muncul.
+Pada `cargo xtask run`, shell bisa diketik di dua tempat: di jendela QEMU
+(layar dan keyboard, seperti komputer sungguhan) atau di terminal tempat
+perintah itu dijalankan (konsol serial). Contoh perintah: `ls -l /bin`,
+`uname -a`, `stty size`, `hello`, atau `musl-hello a b`. `Ctrl-C`
+diteruskan ke program yang sedang berjalan; keluar dari QEMU dengan
+`Ctrl-A X` di terminal. Firmware bisa menelan ketikan sebelum kernel selesai
+boot, jadi tunggu sampai prompt muncul.
+
+## Menjalankan di komputer sungguhan
+
+`build/krypton.iso` (dibuat oleh `cargo xtask image`) adalah image hybrid
+yang bisa di-boot dari flashdisk di PC x86_64, baik lewat UEFI maupun BIOS
+lama:
+
+```sh
+cargo xtask image
+lsblk                       # pastikan nama perangkat flashdisk, misalnya /dev/sdX
+sudo dd if=build/krypton.iso of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+`dd` menghapus seluruh isi perangkat tujuan, jadi periksa namanya dua kali.
+Di Windows, gunakan Rufus (mode DD) atau balenaEtcher.
+
+Lalu boot dari flashdisk itu lewat menu boot firmware:
+
+- **Secure Boot harus dimatikan**, karena bootloader Limine tidak
+  ditandatangani.
+- Krypton berjalan sepenuhnya dari RAM (initramfs) dan belum punya driver
+  disk, jadi disk komputer tidak dibaca atau ditulis.
+- Shell muncul di layar dan diketik dengan keyboard internal laptop atau
+  keyboard PS/2. Keyboard USB bekerja lewat emulasi PS/2 dari firmware; jika
+  tidak merespons, nyalakan "USB Legacy Support" di pengaturan firmware.
+- Matikan komputer dengan tombol power; `exit` di shell menghentikan pid 1
+  dan kernel berhenti.
+
+Dukungan hardware asli masih awal dan belum banyak diuji. Jika boot gagal,
+catat baris terakhir di layar; laporannya sangat membantu.
 
 ## Struktur
 
@@ -79,7 +111,8 @@ muncul.
 | `crates/vfs/` | Pohon file hanya-baca dari initramfs, resolusi path Unix, `struct stat` dan `dirent64` Linux; diuji di host |
 | `crates/arch/` | Lapisan abstraksi hardware; satu-satunya tempat kode khusus arsitektur |
 | `crates/mm/` | Tipe alamat, buddy frame allocator, heap slab, dan stack dengan guard page; diuji di host |
-| `crates/console/` | Konsol teks di atas framebuffer, dengan font Spleen 8x16; diuji di host |
+| `crates/console/` | Konsol teks dan terminal ANSI/VT100 di atas framebuffer, dengan font Spleen 8x16; diuji di host |
+| `crates/keyboard/` | Scancode keyboard PC (set 1) menjadi byte terminal seperti konsol Linux, dan protokol lampu keyboard; diuji di host |
 | `crates/tty/` | Line discipline terminal (mode kanonik dan raw, echo, `termios` Linux, `^C`); diuji di host |
 | `crates/kasync/` | Runtime async kernel: task, executor, timer wheel, `sleep`/`timeout`, primitif sync (`Mutex`, `RwLock`, `Semaphore`, channel, ...), task dump; diuji di host dan dengan loom |
 | `crates/ktest/` | Registri tes in-kernel (makro `ktest!`) |

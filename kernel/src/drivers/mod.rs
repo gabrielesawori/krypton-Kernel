@@ -5,5 +5,6 @@
 
 pub mod framebuffer;
 pub mod hpet;
+pub mod i8042;
 pub mod pit;
 pub mod uart16550;

@@ -153,12 +153,12 @@ ktest::ktest! {
         let child = spawn("/bin/ttyread").expect("spawn");
         // "wrold" diperbaiki dengan empat DEL; `^D` di awal baris berarti
         // akhir file.
-        crate::tty::inject(b"hello wrold\x7f\x7f\x7f\x7forld\n\x04");
+        crate::tty::input(b"hello wrold\x7f\x7f\x7f\x7forld\n\x04");
         wait_for("raw mode", || {
             !crate::tty::termios().canonical() || child.exit.is_finished()
         });
         // Di mode raw, DEL hanyalah byte biasa.
-        crate::tty::inject(b"ab\x7fc");
+        crate::tty::input(b"ab\x7fc");
         let status = block_on(child.exit);
         let output = alloc::string::String::from_utf8(child.process.output()).expect("UTF-8");
         assert_eq!(status, ExitStatus::Exited(0), "output:\n{output}");
@@ -170,7 +170,19 @@ ktest::ktest! {
         reset_tty();
         let child = spawn("/bin/spin").expect("spawn");
         assert_eq!(crate::tty::foreground_group(), child.process.pgid());
-        crate::tty::inject(b"\x03");
+        crate::tty::input(b"\x03");
+        assert_eq!(block_on(child.exit), ExitStatus::Killed(KillReason::Signal(SIGINT)));
+    }
+
+    fn ctrl_c_on_the_keyboard_interrupts_the_foreground_process_group() {
+        if !crate::keyboard::present() {
+            log::warn!("no PS/2 controller; skipping");
+            return;
+        }
+        reset_tty();
+        let child = spawn("/bin/spin").expect("spawn");
+        // Ctrl ditekan, C ditekan dan dilepas, Ctrl dilepas.
+        crate::keyboard::inject(&[0x1d, 0x2e, 0xae, 0x9d]);
         assert_eq!(block_on(child.exit), ExitStatus::Killed(KillReason::Signal(SIGINT)));
     }
 
@@ -178,7 +190,7 @@ ktest::ktest! {
         reset_tty();
         let frames_before = frame::stats().free_frames;
         let shell = spawn("/bin/minish").expect("spawn");
-        crate::tty::inject(
+        crate::tty::input(
             b"echo hello   krypton\nhello\nmusl-hello one two\nnope\necho $?\nspin\n",
         );
         // `^C` hanya untuk `spin`: tunggu sampai program itu sudah di-`execve`
@@ -190,7 +202,7 @@ ktest::ktest! {
                 })
                 .is_empty()
         });
-        crate::tty::inject(b"\x03echo after $?\nexit 3\n");
+        crate::tty::input(b"\x03echo after $?\nexit 3\n");
         let status = block_on(shell.exit);
         let output = alloc::string::String::from_utf8(shell.process.output()).expect("UTF-8");
         assert_eq!(status, ExitStatus::Exited(3), "output:\n{output}");
@@ -224,7 +236,7 @@ ktest::ktest! {
         let shell = spawn("/bin/sh").expect("spawn");
         // `hello` dicari lewat `PATH` bawaan busybox; `/usr/bin` adalah
         // symlink ke `/bin`.
-        crate::tty::inject(b"echo hi-$((6*7))\nls /usr/bin/\nhello\ncd /usr/bin; pwd -P\nexit 7\n");
+        crate::tty::input(b"echo hi-$((6*7))\nls /usr/bin/\nhello\ncd /usr/bin; pwd -P\nexit 7\n");
         let status = block_on(shell.exit);
         let output = alloc::string::String::from_utf8(shell.process.output()).expect("UTF-8");
         assert_eq!(status, ExitStatus::Exited(7), "output:\n{output}");
@@ -233,6 +245,33 @@ ktest::ktest! {
         }
         reset_tty();
         assert_no_frame_leak(frames_before);
+    }
+
+    fn busybox_draws_on_the_screen_terminal() {
+        reset_tty();
+        let shell = spawn("/bin/sh").expect("spawn");
+        crate::tty::input(
+            b"clear; printf '\\033[1;32mgreen\\033[0m plain\\n'; stty size\nexit 4\n",
+        );
+        let status = block_on(shell.exit);
+        let output = alloc::string::String::from_utf8(shell.process.output()).expect("UTF-8");
+        assert_eq!(status, ExitStatus::Exited(4), "output:\n{output}");
+        let winsize = crate::tty::winsize();
+        let size = alloc::format!("\n{} {}\n", winsize.rows, winsize.columns);
+        assert!(output.contains(&size), "missing {size:?} in:\n{output}");
+
+        let Some(lines) = crate::logger::console_lines() else {
+            log::warn!("no framebuffer console; skipping the screen check");
+            return;
+        };
+        assert_eq!(
+            (usize::from(winsize.columns), usize::from(winsize.rows)),
+            crate::logger::console_size().expect("console")
+        );
+        // `clear` mengosongkan layar, dan escape warna tidak tampil sebagai
+        // teks.
+        assert_eq!(lines.first().map(String::as_str), Some("green plain"), "{lines:?}");
+        assert_eq!(lines.get(1), Some(&size.trim().into()), "{lines:?}");
     }
 
     fn missing_programs_are_reported() {

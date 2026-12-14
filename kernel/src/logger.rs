@@ -13,7 +13,7 @@
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
-use ::console::{Console, DEFAULT_FOREGROUND, Rgb};
+use ::console::{Attributes, Console, DEFAULT_FOREGROUND, Rgb};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 use crate::drivers::uart16550::{COM1, Uart16550};
@@ -145,6 +145,8 @@ impl Log for KernelLogger {
         let mut sinks = SINKS.lock();
         let sinks = &mut *sinks;
         sinks.history.push(&[level as u8]);
+        // Warna log tidak boleh mengubah atribut milik output program.
+        let attributes = sinks.console.as_ref().map(Console::attributes);
         let mut out = Tee {
             serial: sinks.serial.as_mut(),
             console: sinks.console.as_mut().filter(|_| level <= CONSOLE_LEVEL),
@@ -167,6 +169,9 @@ impl Log for KernelLogger {
         let _ = writeln!(out, "[{:<5}] {}: {}", level, record.target(), record.args());
         if let Some(console) = out.console {
             console.flush();
+        }
+        if let (Some(console), Some(attributes)) = (sinks.console.as_mut(), attributes) {
+            console.set_attributes(attributes);
         }
     }
 
@@ -211,13 +216,26 @@ pub fn attach_console(mut console: Console<'static>) {
             in_timestamp = false;
         }
     });
+    console.set_attributes(Attributes::DEFAULT);
     console.flush();
     sinks.console = Some(console);
 }
 
+/// Apakah port serial COM1 ditemukan saat [`init`].
+pub fn serial_present() -> bool {
+    SINKS.lock().serial.is_some()
+}
+
+/// Ukuran konsol layar dalam karakter, `(kolom, baris)`.
+pub fn console_size() -> Option<(usize, usize)> {
+    let sinks = SINKS.lock();
+    let console = sinks.console.as_ref()?;
+    Some((console.columns(), console.rows()))
+}
+
 /// Menulis byte mentah (output program user lewat TTY) ke serial dan layar,
 /// tanpa cap waktu dan tanpa masuk riwayat log. Konversi `\n` sudah
-/// dilakukan line discipline.
+/// dilakukan line discipline; escape sequence diurai konsol layar.
 pub fn write_raw(bytes: &[u8]) {
     let mut sinks = SINKS.lock();
     if let Some(serial) = sinks.serial.as_mut() {
@@ -226,10 +244,7 @@ pub fn write_raw(bytes: &[u8]) {
         }
     }
     if let Some(console) = sinks.console.as_mut() {
-        console.set_foreground(::console::DEFAULT_FOREGROUND);
-        for &byte in bytes {
-            console.write_byte(byte);
-        }
+        console.write_bytes(bytes);
         console.flush();
     }
 }

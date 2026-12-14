@@ -146,6 +146,53 @@ impl Termios {
     }
 }
 
+/// `struct winsize` milik ABI Linux (`TIOCGWINSZ`/`TIOCSWINSZ`): ukuran
+/// terminal dalam karakter, ditambah ukuran piksel yang jarang dipakai.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Winsize {
+    pub rows: u16,
+    pub columns: u16,
+    pub x_pixels: u16,
+    pub y_pixels: u16,
+}
+
+impl Winsize {
+    /// Ukuran struct di memori user.
+    pub const SIZE: usize = 8;
+    /// Ukuran VT100 klasik.
+    pub const DEFAULT: Self = Self::new(25, 80);
+
+    pub const fn new(rows: u16, columns: u16) -> Self {
+        Self {
+            rows,
+            columns,
+            x_pixels: 0,
+            y_pixels: 0,
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        for (i, value) in [self.rows, self.columns, self.x_pixels, self.y_pixels]
+            .into_iter()
+            .enumerate()
+        {
+            bytes[i * 2..i * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+        let field = |i: usize| u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+        Self {
+            rows: field(0),
+            columns: field(1),
+            x_pixels: field(2),
+            y_pixels: field(3),
+        }
+    }
+}
+
 /// Sinyal yang dibangkitkan karakter khusus (dengan `ISIG`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -433,6 +480,19 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn winsize_uses_the_linux_layout() {
+        let winsize = Winsize {
+            rows: 50,
+            columns: 160,
+            x_pixels: 1280,
+            y_pixels: 800,
+        };
+        let bytes = winsize.to_bytes();
+        assert_eq!(bytes, [50, 0, 160, 0, 0x00, 0x05, 0x20, 0x03]);
+        assert_eq!(Winsize::from_bytes(&bytes), winsize);
     }
 
     #[test]

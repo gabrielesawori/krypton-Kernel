@@ -11,6 +11,7 @@ mod boot;
 mod drivers;
 mod fs;
 mod irq;
+mod keyboard;
 mod logger;
 mod mm;
 mod panic;
@@ -96,6 +97,7 @@ extern "C" fn kernel_main() -> ! {
     arch::cpu::enable_interrupts();
     log::debug!("interrupts enabled");
     tty::init();
+    keyboard::init();
 
     #[cfg(feature = "ktest")]
     ktest_runner::run();

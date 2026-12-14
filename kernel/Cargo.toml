@@ -24,6 +24,7 @@ console.workspace = true
 cpio.workspace = true
 elf.workspace = true
 kasync.workspace = true
+keyboard.workspace = true
 ktest.workspace = true
 mm.workspace = true
 tty.workspace = true

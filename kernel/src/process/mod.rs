@@ -42,6 +42,7 @@ pub const SIGFPE: u32 = 8;
 pub const SIGKILL: u32 = 9;
 pub const SIGSEGV: u32 = 11;
 pub const SIGTSTP: u32 = 20;
+pub const SIGWINCH: u32 = 28;
 const SIG_DFL: u64 = 0;
 const SIG_IGN: u64 = 1;
 

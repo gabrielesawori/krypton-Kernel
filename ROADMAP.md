@@ -323,6 +323,12 @@ procfs dasar; pipe; `openat`, `close`, `getdents64`, `stat`/`fstat`/`newfstatat`
 **Selesai jika:** shell busybox interaktif lewat serial bisa menjalankan `ls`,
 `cat`, `echo`, `mkdir`, redirect, dan pipeline (`ls | grep x`).
 
+**Progres:** sebelum v0.4, sebagian TTY dari v0.6 dimajukan lagi supaya
+Krypton bisa dicoba di komputer sungguhan: keyboard PS/2 (i8042, terjemahan
+seperti konsol Linux, lampu lock), konsol framebuffer sebagai terminal
+ANSI/VT100 dengan kursor, dan ukuran terminal (`TIOCGWINSZ`/`TIOCSWINSZ`).
+Mesin tanpa port serial kini cukup memakai layar dan keyboard.
+
 **Titik awal:** v0.3 sudah punya tabel fd, cwd, dan syscall file di atas
 pohon hanya-baca dari initramfs. Pohon itu akan diganti VFS sungguhan
 (inode, dentry, mount) dengan initramfs yang diekstrak ke tmpfs, sehingga
